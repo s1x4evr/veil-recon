@@ -4,4 +4,4 @@
 __pycache__/
 .pytest_cache/
 *.pyc
-data/profiles/*.conf
+**/data/profiles/*.conf
