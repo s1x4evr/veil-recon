@@ -1,0 +1,38 @@
+# yamllint profile for ~/scanner/work (docker-compose, runbooks, searxng settings)
+# Goal: catch real YAML defects (indentation, dup keys, trailing spaces) without
+# noise on comment formatting and long URLs.
+extends: default
+
+rules:
+  line-length:
+    max: 160
+    level: warning
+    allow-non-breakable-inline-mappings: true
+    allow-non-breakable-words: true
+
+  # Comments: keep "no space after #" as warning, drop layout policing.
+  comments:
+    level: warning
+    min-spaces-from-content: 1
+  comments-indentation: disable
+
+  # Runbooks/settings.yml do not all start with an explicit document marker.
+  document-start: disable
+
+  # Mixed styles across compose files and runbooks; enforce only consistency.
+  indentation:
+    spaces: consistent
+    indent-sequences: consistent
+
+  empty-lines:
+    max: 2
+    max-start: 0
+    max-end: 1
+
+  # YAML 1.2 booleans: on/off/yes/no are used as string values in some runbooks.
+  truthy:
+    level: warning
+    check-keys: false
+
+  new-lines:
+    level: warning
