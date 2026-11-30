@@ -1,0 +1,76 @@
+services:
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: scanner
+
+    restart: unless-stopped
+
+    dns:
+      - 172.30.0.2
+
+    environment:
+      SCANNER_DATA_DIR: /opt/data/scanner
+
+      SCANNER_API_HOST: 0.0.0.0
+      SCANNER_API_PORT: "8080"
+
+      SCANNER_MCP_HOST: 0.0.0.0
+      SCANNER_MCP_PORT: "8081"
+
+      # Synchronous HTTP client timeout for short API calls.
+      # Long-running scans (subfinder, naabu, nmap, gobuster, ffuf, nuclei_audit)
+      # run in detached workers and are polled via *_status tools.
+      SCANNER_API_TIMEOUT: "40"
+
+      # VPN Gateway & Routing Guard
+      VPN_GATEWAY: "172.30.0.2"
+      VPN_GATEWAY_URL: "http://172.30.0.2:8085"
+      VPN_API_TOKEN: "${VPN_API_TOKEN:-}"
+
+      # External Threat Intelligence API Keys
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      CENSYS_API_TOKEN: "${CENSYS_API_TOKEN:-}"
+      ABUSEIPDB_API_KEY: "${ABUSEIPDB_API_KEY:-}"
+      OTX_API_KEY: "${OTX_API_KEY:-}"
+      URLSCAN_API_KEY: "${URLSCAN_API_KEY:-}"
+      ABUSE_CH_API_KEY: "${ABUSE_CH_API_KEY:-}"
+
+    cap_drop:
+      - ALL
+
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - NET_RAW
+
+    security_opt:
+      - no-new-privileges:true
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+
+    volumes:
+      - ./data:/opt/data
+
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.3
+
+      hermes-scanner:
+        aliases:
+          - scanner-api
+
+    ports: []
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+
+  hermes-scanner:
+    external: true
+    name: hermes-scanner

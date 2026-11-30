@@ -1,0 +1,98 @@
+name: domain-baseline
+version: "1.0"
+description: >
+  Primary baseline reconnaissance and posture audit for a target domain.
+  Registers the asset in SQLite, collects DNS/DMARC/SPF, subdomains, live HTTP
+  endpoints, and saves initial snapshots without burning paid API credits.
+
+inputs:
+  target:
+    type: domain
+    required: true
+    example: "example.com"
+  ownership:
+    type: string
+    default: "verified"
+    allowed: ["verified", "observed"]
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel (exit_ip present)"
+  - tool: api_limits
+    note: "Verify remaining quotas before any optional paid enrichment."
+
+steps:
+  - id: register_asset
+    tool: asset_manage
+    args:
+      action: upsert
+      target: "{{target}}"
+      asset_type: domain
+      ownership: "{{ownership}}"
+      lifecycle: active
+
+  - id: dns_records
+    tool: dnsx
+    args:
+      domain: "{{target}}"
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: dnsx
+        payload: "{{result}}"
+
+  - id: dmarc_posture
+    tool: doh_dns
+    args:
+      domain: "_dmarc.{{target}}"
+      record_type: TXT
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "_dmarc.{{target}}"
+        source_tool: doh_dns
+        payload: "{{result}}"
+        asset_type: dns_record
+
+  - id: spf_posture
+    tool: doh_dns
+    args:
+      domain: "{{target}}"
+      record_type: TXT
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: doh_dns
+        payload: "{{result}}"
+
+  - id: subdomain_enum
+    tool: subfinder
+    async: true
+    args: ["{{target}}"]
+    poll_with: job_status
+    on_finished:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: subfinder
+        payload: "{{job_id}}"
+
+  - id: http_probe
+    tool: httpx
+    args:
+      target: "{{target}}"
+      ports: "80,443,8080,8443"
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: httpx
+        payload: "{{result}}"
+
+escalation_rules:
+  - condition: "policy_weakened or missing DMARC/SPF"
+    action: "Highlight mail spoofing risk in final report."
+  - condition: "new_asset subdomains discovered > 0"
+    action: "Run bulk_dns on discovered subdomains to separate live hosts from NXDOMAIN."

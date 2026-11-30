@@ -1,0 +1,98 @@
+name: delta-watch
+version: "1.0"
+description: >
+  Incremental EASM delta monitoring runbook. Collects lightweight perimeter
+  state, computes deterministic delta via SQLite snapshots, and triggers
+  expensive or active scans ONLY on newly discovered or modified assets.
+
+inputs:
+  target:
+    type: domain_or_ip
+    required: true
+    example: "example.com"
+  target_type:
+    type: string
+    default: "domain"
+    allowed: ["domain", "ip"]
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel before active probing"
+  - tool: asset_manage
+    args:
+      action: get
+      target: "{{target}}"
+    guard: "Abort if ownership == 'ignored' or lifecycle in ['superseded', 'archived']."
+
+steps:
+  - id: check_subdomains
+    when: "target_type == 'domain'"
+    tool: subfinder
+    async: true
+    args: ["{{target}}"]
+    poll_with: job_status
+    on_finished:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: subfinder
+        payload: "{{job_id}}"
+
+  - id: check_ports
+    tool: naabu
+    async: true
+    args: ["{{target}}", "quick"]
+    poll_with: job_status
+    on_finished:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: naabu
+        payload: "{{job_id}}"
+
+  - id: check_http_tls
+    tool: httpx
+    args:
+      target: "{{target}}"
+      ports: "80,443,8080,8443"
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: httpx
+        payload: "{{result}}"
+
+  - id: check_dmarc
+    when: "target_type == 'domain'"
+    tool: doh_dns
+    args:
+      domain: "_dmarc.{{target}}"
+      record_type: TXT
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "_dmarc.{{target}}"
+        source_tool: doh_dns
+        payload: "{{result}}"
+        asset_type: dns_record
+
+  - id: evaluate_delta
+    tool: asset_diff
+    args:
+      target: "{{target}}"
+      include_acknowledged: false
+
+escalation_rules:
+  - condition: "event_type == 'port_opened' and severity == 'high'"
+    require_quota_check: true
+    steps:
+      - "Check api_limits before paid calls."
+      - "Run service_fingerprint on opened ports."
+      - "Optionally call censys_view on target IP if monthly Censys quota > 15."
+  - condition: "event_type == 'new_asset' and asset_type != 'dns_record'"
+    steps:
+      - "Run httpx probe on newly discovered subdomain/endpoint."
+      - "Run nuclei_audit (tags: tech,ssl,headers) on new live web endpoint."
+  - condition: "event_type == 'policy_weakened' or event_type == 'tls_changed'"
+    steps:
+      - "Flag immediately for operator alert; do NOT auto-acknowledge high severity events."

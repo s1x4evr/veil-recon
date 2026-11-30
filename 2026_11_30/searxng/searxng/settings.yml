@@ -1,0 +1,88 @@
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "Hermes SearXNG"
+
+server:
+  secret_key: secret_key
+  bind_address: "0.0.0.0"
+  port: 8080
+  base_url: http://searxng:8080/
+  limiter: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "ru"
+  formats:
+    - html
+    - json
+
+outgoing:
+  useragent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  request_timeout: 10.0
+  max_request_timeout: 15.0
+  pool_connections: 50
+  pool_maxsize: 10
+  enable_http2: false
+
+engines:
+  # === Стабильное боевое ядро ===
+  - name: google cse
+    engine: google_cse
+    disabled: false
+
+  - name: bing
+    engine: bing
+    request_interval: 1.5
+    disabled: false
+
+  - name: yahoo
+    engine: yahoo
+    request_interval: 1.5
+    disabled: false
+
+  - name: seznam
+    engine: seznam
+    request_interval: 2.0
+    disabled: false
+
+  - name: yandex
+    engine: yandex
+    categories: general
+    request_interval: 3.5
+    disabled: false
+
+  # === Отключаем проблемные бэкенды ===
+  - name: duckduckgo
+    engine: duckduckgo
+    disabled: true
+
+  - name: duckduckgo web
+    engine: duckduckgo_web
+    disabled: true
+
+  - name: google
+    engine: google
+    disabled: true
+
+  - name: brave
+    engine: brave
+    disabled: true
+
+  - name: qwant
+    engine: qwant
+    disabled: true
+
+  - name: startpage
+    engine: startpage
+    disabled: true
+
+  - name: wikipedia
+    engine: wikipedia
+    disabled: true
+
+  - name: wikidata
+    engine: wikidata
+    disabled: true

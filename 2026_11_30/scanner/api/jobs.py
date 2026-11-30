@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+
+"""
+Asynchronous scanner job manager.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from queue import Full, Queue
+from threading import Event, Lock, Thread
+from typing import Any
+from uuid import uuid4
+
+from wrappers.common import BASE_DIR
+from wrappers.executor import execute, sanitize_args
+
+
+MAX_QUEUE_SIZE = 8
+
+JOB_RETENTION_SECONDS = 3600
+
+RETENTION_SWEEP_INTERVAL_SECONDS = 300
+
+
+@dataclass
+class Job:
+    job_id: str
+    tool: str
+    args: list[Any]
+
+    timeout: int | None = None
+
+    status: str = "queued"
+
+    created_at: str = field(
+        default_factory=lambda: datetime.now(
+            timezone.utc
+        ).isoformat()
+    )
+
+    started_at: str | None = None
+    finished_at: str | None = None
+
+    result: dict[str, Any] | None = None
+
+
+class JobManager:
+    """
+    Process-local asynchronous job manager.
+
+    Exactly one worker executes jobs at a time.
+    """
+
+    def __init__(
+        self,
+        max_queue_size: int = MAX_QUEUE_SIZE,
+        retention_seconds: int = JOB_RETENTION_SECONDS,
+    ):
+        self.queue: Queue[str] = Queue(
+            maxsize=max_queue_size
+        )
+
+        self.jobs: dict[str, Job] = {}
+
+        self.lock = Lock()
+
+        self.retention_seconds = retention_seconds
+
+        self.worker = Thread(
+            target=self._worker_loop,
+            name="scanner-job-worker",
+            daemon=True,
+        )
+
+        self.worker.start()
+
+        self._stop_retention = Event()
+
+        self.retention_worker = Thread(
+            target=self._retention_loop,
+            name="scanner-retention-worker",
+            daemon=True,
+        )
+
+        self.retention_worker.start()
+
+    # --------------------------------------------------
+    # Retention
+    # --------------------------------------------------
+
+    def _retention_loop(self) -> None:
+        """Periodically drop finished jobs older than the retention window."""
+
+        while not self._stop_retention.wait(
+            RETENTION_SWEEP_INTERVAL_SECONDS
+        ):
+
+            try:
+                self._sweep_finished_jobs()
+            except Exception:
+                pass
+
+    def _sweep_finished_jobs(self) -> int:
+        now = time.time()
+        cutoff = now - self.retention_seconds
+        dropped = 0
+
+        with self.lock:
+            for job_id in list(self.jobs.keys()):
+                job = self.jobs[job_id]
+
+                if job.status in ("queued", "running"):
+                    continue
+
+                if job.finished_at is None:
+                    continue
+
+                try:
+                    finished_ts = datetime.fromisoformat(
+                        job.finished_at
+                    ).timestamp()
+                except (TypeError, ValueError):
+                    continue
+
+                if finished_ts < cutoff:
+                    self.jobs.pop(job_id, None)
+                    dropped += 1
+
+        # Sweep expired background worker JSON and paired/orphan artifacts on disk
+        jobs_dir = BASE_DIR / "jobs"
+        if jobs_dir.is_dir():
+            for job_file in jobs_dir.glob("*.json"):
+                try:
+                    mtime = job_file.stat().st_mtime
+                    if mtime >= cutoff:
+                        continue
+                    with job_file.open("r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    status = meta.get("status", "")
+                    end_time = meta.get("end_time")
+                    should_remove = (
+                        status in ("finished", "partial", "error")
+                        and (end_time is None or float(end_time) < cutoff)
+                    ) or mtime < (now - max(self.retention_seconds * 2, 7200))
+
+                    if should_remove:
+                        job_file.unlink(missing_ok=True)
+                        job_file.with_suffix(".out").unlink(missing_ok=True)
+                        dropped += 1
+                except Exception:
+                    continue
+
+            for out_file in jobs_dir.glob("*.out"):
+                try:
+                    if not out_file.with_suffix(".json").exists() and out_file.stat().st_mtime < cutoff:
+                        out_file.unlink(missing_ok=True)
+                        dropped += 1
+                except Exception:
+                    continue
+
+            for extra in list(jobs_dir.glob("*.results.txt")) + list(jobs_dir.glob(".job_*.tmp")):
+                try:
+                    if extra.stat().st_mtime < cutoff:
+                        extra.unlink(missing_ok=True)
+                        dropped += 1
+                except Exception:
+                    continue
+
+        return dropped
+
+    # --------------------------------------------------
+    # Helpers
+    # --------------------------------------------------
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(
+            timezone.utc
+        ).isoformat()
+
+    # --------------------------------------------------
+    # Submit
+    # --------------------------------------------------
+
+    def submit(
+        self,
+        tool: str,
+        args: list[Any],
+        timeout: int | None = None,
+    ) -> Job:
+
+        job = Job(
+            job_id=str(uuid4()),
+            tool=tool,
+            args=list(args),
+            timeout=timeout,
+        )
+
+        with self.lock:
+            self.jobs[job.job_id] = job
+
+        try:
+            self.queue.put_nowait(
+                job.job_id
+            )
+
+        except Full:
+            with self.lock:
+                self.jobs.pop(
+                    job.job_id,
+                    None,
+                )
+
+            raise RuntimeError(
+                "Scanner job queue is full"
+            )
+
+        return job
+
+    # --------------------------------------------------
+    # Get
+    # --------------------------------------------------
+
+    def get(
+        self,
+        job_id: str,
+    ) -> Job | None:
+
+        with self.lock:
+            return self.jobs.get(job_id)
+
+    # --------------------------------------------------
+    # Serialization
+    # --------------------------------------------------
+
+    @staticmethod
+    def serialize(
+        job: Job,
+    ) -> dict[str, Any]:
+
+        return {
+            "job_id": job.job_id,
+            "tool": job.tool,
+            "args": sanitize_args(job.tool, job.args),
+            "timeout": job.timeout,
+            "status": job.status,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "result": job.result,
+        }
+
+    # --------------------------------------------------
+    # Worker
+    # --------------------------------------------------
+
+    def _worker_loop(self) -> None:
+
+        while True:
+
+            job_id = self.queue.get()
+
+            try:
+                self._run_job(
+                    job_id
+                )
+
+            except Exception as exc:
+
+                with self.lock:
+
+                    job = self.jobs.get(
+                        job_id
+                    )
+
+                    if job is not None:
+                        job.status = "error"
+                        job.finished_at = self._now()
+
+                        job.result = {
+                            "status": "error",
+                            "data": None,
+                            "error": (
+                                "Job worker failure: "
+                                f"{exc}"
+                            ),
+                        }
+
+            finally:
+                self.queue.task_done()
+
+    # --------------------------------------------------
+    # Execute
+    # --------------------------------------------------
+
+    def _run_job(
+        self,
+        job_id: str,
+    ) -> None:
+
+        with self.lock:
+
+            job = self.jobs.get(
+                job_id
+            )
+
+            if job is None:
+                return
+
+            job.status = "running"
+            job.started_at = self._now()
+
+        try:
+
+            result = execute(
+                job.tool,
+                job.args,
+                timeout=job.timeout,
+                pre_validated=True,
+            )
+
+            with self.lock:
+
+                job.status = (
+                    "success"
+                    if result.get("status") == "success"
+                    else "error"
+                )
+
+                job.result = result
+
+                job.finished_at = self._now()
+
+        except Exception as exc:
+
+            with self.lock:
+
+                job.status = "error"
+
+                job.result = {
+                    "status": "error",
+                    "data": None,
+                    "error": str(exc),
+                }
+
+                job.finished_at = self._now()

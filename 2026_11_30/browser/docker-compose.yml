@@ -1,0 +1,40 @@
+services:
+  browser:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: browser
+    restart: unless-stopped
+    dns:
+      - 172.30.0.2
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+    shm_size: "512mb"
+    mem_limit: 1280m
+    environment:
+      - MAX_CONCURRENT_SESSIONS=2
+      - CONNECTION_TIMEOUT=30000
+      - MAX_QUEUE_LENGTH=5
+      - REJECT_UNAUTHORIZED=false
+      - ENABLE_DEBUGGER=false
+      - DEFAULT_BLOCK_ADS=true
+      - DEFAULT_STEALTH=true
+      - DEFAULT_LAUNCH_ARGS=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp","--disable-features=AsyncDns"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/json/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.10
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal

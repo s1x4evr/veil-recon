@@ -1,0 +1,50 @@
+services:
+  vpn-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vpn-gateway
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:false
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_API_PORT=8085
+      - VPN_API_TOKEN=${VPN_API_TOKEN:-}
+      - VPN_DNS_UPSTREAMS=1.1.1.1,9.9.9.9
+      - VPN_MTU=1280
+      - VPN_CHECK_INTERVAL=5
+      - VPN_FAIL_THRESHOLD=2
+      - VPN_DEFAULT_PROFILE=01_awg_fr.conf
+      - VPN_PROFILES_DIR=/etc/amnezia/profiles
+      - VPN_STATE_FILE=/var/lib/amnezia/state.json
+    volumes:
+      # Профили монтируются строго Read-Only
+      - ./data/profiles:/etc/amnezia/profiles:ro
+      # Персистентное состояние хранится в именованном Docker-томе (без конфликтов прав на хосте)
+      - vpn-gateway-state:/var/lib/amnezia
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.2
+      vpn-egress:
+        ipv4_address: 172.31.0.2
+
+volumes:
+  vpn-gateway-state:
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+  vpn-egress:
+    external: true
+    name: vpn-gate_vpn-egress

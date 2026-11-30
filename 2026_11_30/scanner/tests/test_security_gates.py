@@ -1,0 +1,1008 @@
+#!/usr/bin/env python3
+"""Regression test suite for Scanner security gates, SSRF controls, EASM storage, quotas, and MCP contracts."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+from subprocess import TimeoutExpired
+import time
+from unittest.mock import MagicMock, patch
+import pytest
+
+from api.jobs import Job, JobManager
+from scanner_mcp import server as mcp_server
+from tools import (
+    abuse_ch,
+    abuseipdb_check,
+    asset_manage,
+    bgpview,
+    browser,
+    bulk_dns,
+    bulk_ip,
+    censys_search,
+    censys_view,
+    curl,
+    dnsx,
+    email_breach_check,
+    enrich_domain,
+    enrich_ip,
+    exiftool,
+    ffuf,
+    ffuf_status,
+    gitleaks,
+    gobuster_status,
+    hackertarget_reverse,
+    html_artifacts,
+    httpx,
+    jarm,
+    katana,
+    naabu,
+    naabu_status,
+    nmap,
+    nmap_status,
+    nuclei_audit,
+    nuclei_status,
+    otx,
+    rdap,
+    robtex_ip,
+    runbook,
+    service_fingerprint,
+    shodan_ip,
+    subfinder_status,
+    testssl,
+    testssl_status,
+    urlscan,
+    usql,
+    virustotal,
+    vpn_ctl,
+    wafw00f,
+    web_search,
+)
+from wrappers import common as common_mod
+from wrappers import quotas as quotas_mod
+from wrappers.confirmation import ConfirmationManager
+from wrappers.executor import NO_SLOT_TOOLS, _enforce_max_output, execute_nested
+from wrappers.storage import (
+    acknowledge_events,
+    get_asset,
+    get_cached_response,
+    get_events,
+    infer_asset_type,
+    record_snapshot,
+    set_cached_response,
+    upsert_asset,
+)
+from wrappers.validation import (
+    ValidationError,
+    parse_and_validate_url,
+    validate_path_within,
+    validate_url,
+)
+
+
+# ==============================================================================
+# 1. Nmap & VPN Control Confirmation Gates (C1 + H4 + P3-5)
+# ==============================================================================
+
+def test_nmap_rejects_client_confirmed_flag():
+    with pytest.raises(ValidationError, match="prohibited"):
+        nmap.validate(["vuln", "1.1.1.1", "443", "--confirmed"])
+
+    with pytest.raises(ValidationError, match="prohibited"):
+        nmap.validate(["full-ports", "1.1.1.1", "--confirm"])
+
+
+def test_nmap_requires_and_consumes_single_use_sqlite_token(tmp_path: Path):
+    mgr = ConfirmationManager(ttl=300, db_path=tmp_path / "confirm.db")
+    with patch.object(nmap, "confirmation_manager", mgr):
+        with pytest.raises(nmap.ConfirmationRequired) as exc_info:
+            nmap.validate(["vuln", "1.1.1.1", "443"])
+
+        token = exc_info.value.token
+        assert token and token.startswith("CNF-") and len(token) == 36
+
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            nmap.validate(["vuln", "8.8.8.8", "443", "--confirm-token", token])
+
+        validated = nmap.validate(["vuln", "1.1.1.1", "443", "--confirm-token", token])
+        assert validated == ["vuln", "1.1.1.1", "443", None, True]
+
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            nmap.validate(["vuln", "1.1.1.1", "443", "--confirm-token", token])
+
+
+def test_nmap_status_rejects_invalid_uuid():
+    with pytest.raises(ValidationError):
+        nmap_status.validate(["../../etc/passwd"])
+
+
+def test_vpn_ctl_requires_api_token_and_confirmation_for_mutations(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(vpn_ctl, "VPN_API_TOKEN", "")
+    monkeypatch.delenv("SKIP_VPN_TOKEN_CHECK", raising=False)
+    with pytest.raises(ValidationError, match="VPN_API_TOKEN"):
+        vpn_ctl.validate(["status"])
+
+    monkeypatch.setattr(vpn_ctl, "VPN_API_TOKEN", "test-secret-token")
+    mgr = ConfirmationManager(ttl=300, db_path=tmp_path / "vpn_confirm.db")
+    with patch.object(vpn_ctl, "confirmation_manager", mgr):
+        assert vpn_ctl.validate(["status"]) == ["status"]
+        assert vpn_ctl.validate(["list"]) == ["list"]
+
+        with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info:
+            vpn_ctl.validate(["switch", "01_awg_fr.conf"])
+
+        token = exc_info.value.token
+        assert token and token.startswith("CNF-")
+
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            vpn_ctl.validate(["switch", "02_awg_de.conf", "--confirm-token", token])
+
+        assert vpn_ctl.validate(["switch", "01_awg_fr.conf", "--confirm-token", token]) == [
+            "switch",
+            "01_awg_fr.conf",
+        ]
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            vpn_ctl.validate(["switch", "01_awg_fr.conf", "--confirm-token", token])
+
+
+# ==============================================================================
+# 2. USQL Password Redaction, Gitleaks Redaction & Job Retention
+# ==============================================================================
+
+def test_usql_does_not_leak_password_in_validation_error():
+    secret_pass = "SuperSecretDbPass_991!"
+    with pytest.raises(ValidationError) as exc_info:
+        usql.validate(["postgres", "1.1.1.1", "5432", "admin", secret_pass])
+
+    assert secret_pass not in str(exc_info.value)
+    assert "Got 5 args" in str(exc_info.value)
+
+
+def test_gitleaks_passes_redact_and_strips_secret_field(tmp_path: Path):
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    captured_cmd = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        report_idx = cmd.index("--report-path") + 1
+        Path(cmd[report_idx]).write_text(
+            json.dumps([{"RuleID": "generic-api-key", "Secret": "RAW_LEAK_123", "Match": "REDACTED"}]),
+            encoding="utf-8",
+        )
+        proc = MagicMock()
+        proc.returncode = 1
+        proc.stderr = ""
+        return proc
+
+    with patch("tools.gitleaks.run", side_effect=fake_run):
+        res = gitleaks.execute([str(repo_dir)])
+
+    assert "--redact" in captured_cmd
+    assert res["findings_count"] == 1
+    assert "Secret" not in res["findings"][0]
+    assert "RAW_LEAK_123" not in json.dumps(res)
+
+
+def test_job_manager_masks_usql_password_and_sweeps_expired_files(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("api.jobs.BASE_DIR", tmp_path)
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    old_ts = time.time() - 7200
+
+    old_job = jobs_dir / "11111111-1111-1111-1111-111111111111.json"
+    old_out = jobs_dir / "11111111-1111-1111-1111-111111111111.out"
+    old_job.write_text(
+        json.dumps({"status": "finished", "end_time": old_ts}),
+        encoding="utf-8",
+    )
+    old_out.write_text("[]", encoding="utf-8")
+    os.utime(old_job, (old_ts, old_ts))
+    os.utime(old_out, (old_ts, old_ts))
+
+    orphan_out = jobs_dir / "44444444-4444-4444-4444-444444444444.out"
+    orphan_out.write_text("[]", encoding="utf-8")
+    os.utime(orphan_out, (old_ts, old_ts))
+
+    old_gobuster_res = jobs_dir / "gobuster_55555555-5555-5555-5555-555555555555.results.txt"
+    old_gobuster_res.write_text("/admin (Status: 200)\n", encoding="utf-8")
+    os.utime(old_gobuster_res, (old_ts, old_ts))
+
+    old_tmp = jobs_dir / ".job_stale123.tmp"
+    old_tmp.write_text("{}", encoding="utf-8")
+    os.utime(old_tmp, (old_ts, old_ts))
+
+    fresh_job = jobs_dir / "22222222-2222-2222-2222-222222222222.json"
+    fresh_job.write_text(
+        json.dumps({"status": "finished", "end_time": time.time()}),
+        encoding="utf-8",
+    )
+
+    jm = JobManager(retention_seconds=3600)
+    jm._stop_retention.set()
+
+    secret_pass = "UltraSecretPass_777!"
+    job = Job(
+        job_id="33333333-3333-3333-3333-333333333333",
+        tool="usql",
+        args=["postgres", "1.1.1.1", 5432, "admin", secret_pass, "prod", "SELECT 1;"],
+    )
+    serialized = jm.serialize(job)
+    assert secret_pass not in json.dumps(serialized)
+    assert serialized["args"][4] == "******"
+
+    swept = jm._sweep_finished_jobs()
+    assert swept >= 4
+    assert not old_job.exists()
+    assert not old_out.exists()
+    assert not orphan_out.exists()
+    assert not old_gobuster_res.exists()
+    assert not old_tmp.exists()
+    assert fresh_job.exists()
+
+
+def test_status_tools_reject_foreign_job_tool(tmp_path: Path, monkeypatch):
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(naabu_status, "JOBS_DIR", str(jobs_dir))
+    monkeypatch.setattr(gobuster_status, "JOBS_DIR", str(jobs_dir))
+    monkeypatch.setattr(ffuf_status, "JOBS_DIR", str(jobs_dir))
+
+    foreign_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    job_file = jobs_dir / f"{foreign_uuid}.json"
+    original_payload = {"job_id": foreign_uuid, "tool": "nmap", "status": "running", "worker_pid": 999999}
+    job_file.write_text(json.dumps(original_payload), encoding="utf-8")
+
+    for mod in (naabu_status, gobuster_status, ffuf_status):
+        res = mod.execute([foreign_uuid])
+        assert res["status"] == "error"
+        assert "belongs to tool 'nmap'" in res["error"]
+
+    assert json.loads(job_file.read_text(encoding="utf-8")) == original_payload
+
+
+def test_status_tools_grace_window_and_expiry_when_worker_pid_is_none(tmp_path: Path, monkeypatch):
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    for mod in (
+        nmap_status,
+        naabu_status,
+        testssl_status,
+        nuclei_status,
+        ffuf_status,
+        gobuster_status,
+        subfinder_status,
+    ):
+        monkeypatch.setattr(mod, "JOBS_DIR", str(jobs_dir))
+
+    # 1. Fresh queued jobs (worker_pid=None) must stay "running", not false "error"
+    for idx, (tool_name, mod) in enumerate(
+        [
+            ("nmap", nmap_status),
+            ("naabu", naabu_status),
+            ("testssl", testssl_status),
+            ("nuclei_audit", nuclei_status),
+            ("ffuf", ffuf_status),
+            ("gobuster", gobuster_status),
+            ("subfinder", subfinder_status),
+        ],
+        start=1,
+    ):
+        jid = f"00000000-0000-0000-0000-00000000000{idx}"
+        (jobs_dir / f"{jid}.json").write_text(
+            json.dumps(
+                {
+                    "job_id": jid,
+                    "tool": tool_name,
+                    "target": "example.com",
+                    "status": "queued",
+                    "worker_pid": None,
+                    "start_time": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = mod.execute([jid])
+        if tool_name == "subfinder":
+            assert res["status"] == "success"
+            assert res["job_status"] == "queued"
+        else:
+            assert res["status"] in ("queued", "running")
+
+    # 2. Expired queued job (worker_pid=None older than max_timeout) must fail
+    stale_id = "99999999-9999-9999-9999-999999999999"
+    (jobs_dir / f"{stale_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": stale_id,
+                "tool": "nmap",
+                "target": "example.com",
+                "status": "queued",
+                "worker_pid": None,
+                "start_time": time.time() - 5000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_res = nmap_status.execute([stale_id])
+    assert stale_res["status"] == "error"
+
+
+def test_naabu_status_recovers_checkpointed_ports_on_worker_exit(tmp_path: Path, monkeypatch):
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(naabu_status, "JOBS_DIR", str(jobs_dir))
+
+    jid = "12121212-1212-1212-1212-121212121212"
+    job_file = jobs_dir / f"{jid}.json"
+    job_file.write_text(
+        json.dumps(
+            {
+                "job_id": jid,
+                "tool": "naabu",
+                "target": "example.com",
+                "status": "running",
+                "worker_pid": 999999,
+                "start_time": time.time() - 10,
+                "open_ports": [80, 443],
+                "ports": [80, 443],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with patch.object(naabu_status, "_worker_alive", return_value=False):
+        res = naabu_status.execute([jid])
+
+    assert res["status"] == "finished"
+    assert res["open_ports"] == [80, 443]
+    assert res["count"] == 2
+
+
+# ==============================================================================
+# 3. Filesystem Path Whitelist & Symlink Protection (N10)
+# ==============================================================================
+
+def test_validate_path_within_blocks_prefix_and_symlink_escapes(tmp_path: Path):
+    allowed_dir = tmp_path / "uploads"
+    allowed_dir.mkdir()
+    evil_sibling = tmp_path / "uploads_evil"
+    evil_sibling.mkdir()
+
+    secret_file = evil_sibling / "secret.txt"
+    secret_file.write_text("SECRET", encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="escapes"):
+        validate_path_within(str(secret_file), [str(allowed_dir)])
+
+    symlink_path = allowed_dir / "escape_link.txt"
+    symlink_path.symlink_to(secret_file)
+    with pytest.raises(ValidationError, match="Symbolic links"):
+        validate_path_within(str(symlink_path), [str(allowed_dir)])
+
+
+def test_gitleaks_and_exiftool_enforce_strict_path_boundaries():
+    with pytest.raises(ValidationError):
+        gitleaks.validate(["/opt/data_evil/repo"])
+    with pytest.raises(ValidationError):
+        exiftool.validate(["/opt/tools_evil/file.jpg"])
+
+
+# ==============================================================================
+# 4. SSRF, IANA Special Blocks, DNS-Rebinding & IP Pinning
+# ==============================================================================
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://127.0.0.1:8080/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/",
+        "http://172.30.0.2/",
+        "http://192.168.1.1/",
+        "http://192.88.99.1/",
+        "http://192.31.196.1/",
+        "http://192.0.0.9/",
+        "http://[::1]:8081/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[fd00::1]/",
+        "http://[2001::1]/",
+        "http://[100::1]/",
+        "file:///etc/passwd",
+        "gopher://1.1.1.1:25/",
+        "http://user:pass@1.1.1.1/",
+    ],
+)
+def test_validate_url_blocks_ssrf_and_non_public_targets(bad_url: str):
+    with pytest.raises(ValidationError):
+        validate_url(bad_url)
+
+
+def test_parse_and_validate_url_accepts_public_ipv4_and_ipv6():
+    _, host4, port4, ips4 = parse_and_validate_url("https://1.1.1.1/dns-query")
+    assert host4 == "1.1.1.1"
+    assert port4 == 443
+    assert ips4 == ["1.1.1.1"]
+
+    _, host6, port6, ips6 = parse_and_validate_url("http://[2606:4700:4700::1111]:8080/")
+    assert host6 == "2606:4700:4700::1111"
+    assert port6 == 8080
+    assert ips6 == ["2606:4700:4700::1111"]
+
+
+def test_httpx_katana_and_nuclei_pin_hostname_to_validated_ip():
+    with patch("tools.httpx.check_target", return_value=(True, ["93.184.216.34"], "")):
+        display, probe, ports, headers = httpx.validate(["https://example.com/login", "80,443"])
+        assert display == "https://example.com/login"
+        assert probe == "https://93.184.216.34/login"
+        assert ports == "80,443"
+        assert "Host: example.com" in headers
+
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")):
+        k_disp, k_pin, k_host, k_depth = katana.validate(["https://example.com/app", "2"])
+        assert k_disp == "https://example.com/app"
+        assert k_pin == "https://93.184.216.34/app"
+        assert k_host == "example.com"
+        assert k_depth == "2"
+
+        n_disp, n_pin, n_host, n_clean, n_tags = nuclei_audit.validate(
+            ["https://example.com", "tech,ssl"]
+        )
+        assert n_disp == "https://example.com"
+        assert n_pin == "https://93.184.216.34"
+        assert n_host == "example.com"
+        assert n_clean == "example.com"
+        assert n_tags == "tech,ssl"
+
+
+def test_jarm_naabu_testssl_and_fingerprint_preserve_pinned_ip():
+    with patch("tools.jarm.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert jarm.validate(["example.com", "8443"]) == ["example.com", "93.184.216.34", 8443]
+
+    with patch("tools.naabu.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert naabu.validate(["example.com", "quick"]) == [
+            "example.com",
+            "93.184.216.34",
+            "quick",
+            "profile",
+        ]
+
+    with patch("tools.testssl.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert testssl.validate(["example.com", "443"]) == ["example.com", "93.184.216.34", 443]
+
+    with patch("tools.service_fingerprint.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert service_fingerprint.validate(["example.com", "80,443"]) == [
+            "example.com",
+            "93.184.216.34",
+            "80,443",
+        ]
+
+
+def test_curl_supports_ipv6_resolve_pinning():
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["2606:4700:4700::1111"], ""),
+    ):
+        url, is_head, headers = curl.validate(["-I", "https://ipv6only.example.org/"])
+        assert url == "https://ipv6only.example.org/"
+        assert is_head is True
+        assert headers == []
+
+
+def test_ffuf_wafw00f_and_html_artifacts_validate_and_pin():
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["93.184.216.34"], ""),
+    ):
+        raw_url, pinned_url, host_header, _ = ffuf.validate(["https://example.com/FUZZ"])
+        assert raw_url == "https://example.com/FUZZ"
+        assert pinned_url == "https://93.184.216.34/FUZZ"
+        assert host_header == "example.com"
+
+        assert wafw00f.validate(["https://example.com"]) == [
+            "https://example.com",
+            "https://93.184.216.34",
+            "example.com",
+        ]
+        assert html_artifacts.validate(["https://example.com"]) == ["https://example.com"]
+
+
+def test_wafw00f_execute_uses_temp_headers_file_and_handles_timeout():
+    captured_cmd = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        assert "-H" in cmd
+        hdr_path = cmd[cmd.index("-H") + 1]
+        assert os.path.isfile(hdr_path)
+        assert Path(hdr_path).read_text(encoding="utf-8").strip() == "Host: example.com"
+        proc = MagicMock()
+        proc.stdout = "[]"
+        proc.stderr = ""
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.wafw00f.run", side_effect=fake_run):
+        res = wafw00f.execute(["https://example.com", "https://93.184.216.34", "example.com"])
+        assert res["returncode"] == 0
+
+    hdr_path = captured_cmd[captured_cmd.index("-H") + 1]
+    assert not os.path.exists(hdr_path)
+
+    with patch("tools.wafw00f.run", side_effect=TimeoutExpired(cmd="wafw00f", timeout=5)):
+        timeout_res = wafw00f.execute(
+            ["https://example.com", "https://93.184.216.34", "example.com"],
+            timeout=5,
+        )
+        assert timeout_res["status"] == "error"
+        assert "timed out" in timeout_res["error"]
+
+
+def test_dnsx_blocks_internal_dns_resolution():
+    import ipaddress
+
+    with patch("tools.dnsx.resolve_all", return_value=[ipaddress.ip_address("10.10.0.5")]):
+        with pytest.raises(ValidationError, match="non-public"):
+            dnsx.validate(["internal.corp.example"])
+
+    with patch("tools.dnsx.resolve_all", return_value=[ipaddress.ip_address("93.184.216.34")]):
+        assert dnsx.validate(["example.com"]) == ["example.com"]
+
+
+def test_osint_modules_reject_non_canonical_or_private_ip_literals(monkeypatch):
+    monkeypatch.setenv("ABUSEIPDB_API_KEY", "dummy")
+    for mod in (abuseipdb_check, shodan_ip, robtex_ip, hackertarget_reverse, bgpview):
+        with pytest.raises(ValidationError):
+            mod.validate(["127.0.0.1"])
+        with pytest.raises(ValidationError):
+            mod.validate(["0x7f000001"])
+
+    for bad_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"):
+        with pytest.raises(ValidationError):
+            rdap.validate([bad_ip])
+
+
+def test_browser_bulk_dns_and_bulk_ip_block_internal_targets():
+    with pytest.raises(ValidationError):
+        browser.validate(["http://127.0.0.1:8080"])
+    with pytest.raises(ValidationError):
+        browser.validate(["http://172.30.0.2"])
+
+    with pytest.raises(ValidationError):
+        bulk_dns.validate(["127.0.0.1"])
+    with pytest.raises(ValidationError):
+        bulk_dns.validate([",".join(f"sub{i}.example.com" for i in range(105))])
+
+    with pytest.raises(ValidationError):
+        bulk_ip.validate(["10.0.0.1"])
+    with pytest.raises(ValidationError):
+        bulk_ip.validate(["169.254.169.254"])
+
+
+# ==============================================================================
+# 5. EASM Storage, Quotas, Refunds & False-Clean Guards
+# ==============================================================================
+
+def test_storage_snapshot_diff_and_ack_guards(tmp_path: Path):
+    db = tmp_path / "assets.db"
+    upsert_asset("example.org", asset_type="domain", ownership="verified", db_path=db)
+
+    assert infer_asset_type("_dmarc.example.org") == "dns_record"
+
+    res1 = record_snapshot(
+        target="example.org",
+        source_tool="naabu",
+        raw_payload={"open_ports": [80, 443]},
+        db_path=db,
+    )
+    assert res1["baseline_created"] is True
+
+    with pytest.raises(ValueError, match="failed execution"):
+        record_snapshot(
+            target="example.org",
+            source_tool="naabu",
+            raw_payload={"status": "error", "error": "timeout"},
+            db_path=db,
+        )
+
+    res2 = record_snapshot(
+        target="example.org",
+        source_tool="naabu",
+        raw_payload={"open_ports": [80, 443, 6379]},
+        db_path=db,
+    )
+    assert res2["changed"] is True
+    assert any(
+        ev["event_type"] == "port_opened" and ev["severity"] == "high"
+        for ev in res2["events"]
+    )
+
+    with pytest.raises(ValidationError):
+        asset_manage.validate(["ack"])
+    with pytest.raises(ValueError):
+        acknowledge_events(db_path=db)
+
+    events = get_events(target="example.org", only_unacknowledged=True, db_path=db)
+    assert len(events) >= 1
+    assert acknowledge_events(target="example.org", db_path=db) >= 1
+    assert get_events(target="example.org", only_unacknowledged=True, db_path=db) == []
+
+
+def test_record_snapshot_preserves_existing_asset_type_and_ownership(tmp_path: Path):
+    db = tmp_path / "assets.db"
+    upsert_asset("scanme.nmap.org", asset_type="domain", ownership="observed", db_path=db)
+
+    snap = record_snapshot(
+        target="scanme.nmap.org",
+        source_tool="dns",
+        raw_payload={"status": "success", "records": ["45.33.32.156"]},
+        asset_type="dns_record",
+        ownership="verified",
+        db_path=db,
+    )
+    assert snap["baseline_created"] is True
+    assert snap["asset"]["asset_type"] == "domain"
+    assert snap["asset"]["ownership"] == "observed"
+
+    stored = get_asset("scanme.nmap.org", db_path=db)
+    assert stored is not None
+    assert stored["asset_type"] == "domain"
+    assert stored["ownership"] == "observed"
+
+    # Explicit upsert_asset (asset_manage) still updates metadata
+    updated, is_new = upsert_asset(
+        "scanme.nmap.org",
+        asset_type="subdomain",
+        ownership="ignored",
+        db_path=db,
+    )
+    assert is_new is False
+    assert updated["asset_type"] == "subdomain"
+    assert updated["ownership"] == "ignored"
+
+    # Subsequent snapshot must not un-ignore the asset or clobber its type
+    snap2 = record_snapshot(
+        target="scanme.nmap.org",
+        source_tool="naabu",
+        raw_payload={"open_ports": [22, 80]},
+        asset_type="ip",
+        ownership="verified",
+        db_path=db,
+    )
+    assert snap2["asset"]["asset_type"] == "subdomain"
+    assert snap2["asset"]["ownership"] == "ignored"
+    assert snap2["events"] == []
+
+    # Brand new asset created via record_snapshot still honors initial metadata
+    fresh = record_snapshot(
+        target="new.example.org",
+        source_tool="naabu",
+        raw_payload={"open_ports": [443]},
+        asset_type="domain",
+        ownership="verified",
+        db_path=db,
+    )
+    assert fresh["asset"]["asset_type"] == "domain"
+    assert fresh["asset"]["ownership"] == "verified"
+
+
+def test_api_ttl_cache_and_quota_refund_and_daily_reset(tmp_path: Path, monkeypatch):
+    db = tmp_path / "cache.db"
+    assert get_cached_response("virustotal", "domain:example.org:summary", db_path=db) is None
+
+    set_cached_response(
+        "virustotal",
+        "domain:example.org:summary",
+        "example.org",
+        {"status": "success", "reputation": 10},
+        ttl_seconds=3600,
+        db_path=db,
+    )
+    hit = get_cached_response("virustotal", "domain:example.org:summary", db_path=db)
+    assert hit is not None
+    assert hit["cached"] is True
+    assert hit["reputation"] == 10
+
+    q_file = tmp_path / "quotas.json"
+    monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(q_file))
+    monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(q_file) + ".lock")
+
+    ok, info = quotas_mod.check_and_deduct("otx", cost=3)
+    assert ok is True
+    assert info["spent"] == 3
+
+    refunded = quotas_mod.refund("otx", cost=2)
+    assert refunded["spent"] == 1
+    assert refunded["remaining"] == quotas_mod.SERVICE_CONFIGS["otx"]["limit"] - 1
+
+    # Simulate yesterday's UTC reset timestamp -> get_all_quotas must reset spent to 0
+    yesterday_epoch = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    raw_q = json.loads(q_file.read_text(encoding="utf-8"))
+    raw_q["otx"]["spent"] = 25
+    raw_q["otx"]["last_reset_epoch"] = yesterday_epoch
+    q_file.write_text(json.dumps(raw_q), encoding="utf-8")
+
+    all_q = quotas_mod.get_all_quotas()
+    assert all_q["otx"]["spent"] == 0
+    assert all_q["otx"]["remaining"] == quotas_mod.SERVICE_CONFIGS["otx"]["limit"]
+
+
+def test_paid_apis_refund_quota_on_upstream_error(tmp_path: Path, monkeypatch):
+    q_file = tmp_path / "quotas.json"
+    monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(q_file))
+    monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(q_file) + ".lock")
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "vt-key")
+    monkeypatch.setenv("CENSYS_API_TOKEN", "censys_tok")
+    monkeypatch.setenv("ABUSEIPDB_API_KEY", "abuse-key")
+    monkeypatch.setenv("URLSCAN_API_KEY", "urlscan-key")
+
+    with patch("tools.virustotal.get_cached_response", return_value=None), \
+         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="vt", timeout=5)):
+        res_vt = virustotal.execute(["ip_address", "1.1.1.1", "summary", True])
+        assert res_vt["status"] == "error"
+
+    with patch("tools.censys_view.get_cached_response", return_value=None), \
+         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)):
+        res_cv = censys_view.execute(["1.1.1.1", "1.1.1.1", True])
+        assert res_cv["status"] == "error"
+
+    with patch("tools.censys_search.get_cached_response", return_value=None), \
+         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)):
+        res_cs = censys_search.execute(["services.port: 443", True])
+        assert res_cs["status"] == "error"
+
+    with patch("tools.abuseipdb_check.get_cached_response", return_value=None), \
+         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="abuse", timeout=5)):
+        res_ab = abuseipdb_check.execute(["1.1.1.1", "1.1.1.1", True])
+        assert res_ab["status"] == "error"
+
+    with patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="urlscan", timeout=5)):
+        res_us = urlscan.execute(["search", "domain:example.com"])
+        assert res_us["status"] == "error"
+
+    quotas_snapshot = quotas_mod.get_all_quotas()
+    for srv in ("virustotal", "censys", "abuseipdb", "urlscan"):
+        assert quotas_snapshot[srv]["spent"] == 0
+
+
+def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip():
+    with pytest.raises(ValidationError, match="does not support"):
+        abuse_ch.validate(["https://example.com/payload.exe", "threatfox"])
+
+    with patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="abuse_ch", timeout=5)):
+        ach_res = abuse_ch.execute(["1.1.1.1", "ip", "auto"])
+        assert ach_res["status"] == "error"
+        assert "threatfox" in ach_res["sources_failed"]
+
+    fake_resp = MagicMock()
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.read.return_value = json.dumps({"breaches": []}).encode("utf-8")
+    with patch("urllib.request.urlopen", return_value=fake_resp):
+        eb_res = email_breach_check.execute(["clean@example.com"])
+        assert eb_res["status"] == "success"
+        assert eb_res["breached"] is False
+        assert eb_res["breach_count"] == 0
+
+    def fake_nested_unverified(tool, args, timeout=5, parent_tool=""):
+        if tool == "abuseipdb_check":
+            return {"status": "error", "error": "timeout"}
+        if tool == "bgpview":
+            return {"status": "success", "as_country": "DE", "asn": 24940, "as_name": "HETZNER"}
+        return {"status": "success"}
+
+    with patch("tools.bulk_ip.execute_nested", side_effect=fake_nested_unverified):
+        bip_res = bulk_ip.execute([["1.1.1.1"], False])
+        assert bip_res["status"] == "partial"
+        assert bip_res["results"][0]["country"] == "DE"
+        assert bip_res["results"][0]["threat_level"] == "UNVERIFIED"
+
+    def fake_nested_partial_c2(tool, args, timeout=5, parent_tool=""):
+        if tool == "abuse_ch":
+            return {
+                "status": "partial",
+                "is_malicious": True,
+                "malware_families": ["CobaltStrike"],
+            }
+        return {"status": "success", "abuse_score": 0, "as_country": "NL"}
+
+    with patch("tools.bulk_ip.execute_nested", side_effect=fake_nested_partial_c2):
+        bip_c2 = bulk_ip.execute([["1.1.1.1"], False])
+        assert bip_c2["results"][0]["threat_level"] == "CRITICAL_C2"
+        assert bip_c2["results"][0]["c2_family"] == "CobaltStrike"
+
+
+def test_enrich_ip_parses_flat_shodan_and_partial_abuse_ch():
+    def fake_nested(tool, args, timeout=10, parent_tool=""):
+        if tool == "shodan_ip":
+            return {
+                "status": "success",
+                "open_ports": [443, 22],
+                "vulns": ["CVE-2024-6387"],
+                "hostnames": ["edge.example.com"],
+            }
+        if tool == "abuse_ch":
+            return {
+                "status": "partial",
+                "is_malicious": True,
+                "malware_families": ["Sliver"],
+            }
+        if tool == "rdap":
+            return {"status": "success", "network_name": "TEST-NET", "country": "US"}
+        return {"status": "success", "abuse_score": 0, "total_reports": 0}
+
+    with patch("tools.enrich_ip.execute_nested", side_effect=fake_nested):
+        res = enrich_ip.execute(["1.1.1.1"])
+
+    assert res["ports"] == [22, 443]
+    assert res["cves"] == ["CVE-2024-6387"]
+    assert res["hostnames"] == ["edge.example.com"]
+    assert res["network"]["range"] is None
+    assert res["threat_level"] == "CRITICAL / BOTNET C2"
+
+
+def test_urlscan_submit_constructs_validated_result_url_from_uuid(tmp_path: Path, monkeypatch):
+    q_file = tmp_path / "quotas.json"
+    monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(q_file))
+    monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(q_file) + ".lock")
+    monkeypatch.setenv("URLSCAN_API_KEY", "urlscan-key")
+
+    valid_uuid = "12345678-1234-1234-1234-123456789abc"
+    captured_urls = []
+
+    def fake_urlopen(req, timeout=10):
+        captured_urls.append(req.full_url)
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        if req.full_url.endswith("/scan/"):
+            resp.read.return_value = json.dumps(
+                {"uuid": valid_uuid, "api": "http://169.254.169.254/evil"}
+            ).encode("utf-8")
+        else:
+            resp.read.return_value = json.dumps(
+                {"page": {"ip": "93.184.216.34"}, "lists": {"ips": [], "domains": []}}
+            ).encode("utf-8")
+        return resp
+
+    with patch("time.sleep"), \
+         patch("wrappers.validation.check_target", return_value=(True, ["104.18.21.226"], "")), \
+         patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        res = urlscan.execute(["submit", "https://example.com"])
+
+    assert res["status"] == "success"
+    assert captured_urls[1] == f"https://urlscan.io/api/v1/result/{valid_uuid}/"
+    assert "169.254.169.254" not in captured_urls[1]
+
+
+def test_enrich_domain_filters_private_ips_and_detects_cloudflare():
+    import ipaddress
+
+    with patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}), \
+         patch(
+             "tools.enrich_domain.resolve_all",
+             return_value=[
+                 ipaddress.ip_address("10.0.0.5"),
+                 ipaddress.ip_address("104.21.10.5"),
+             ],
+         ):
+        res = enrich_domain.execute(["example.com"])
+        assert res["current_ip"] == "104.21.10.5"
+        assert res["public_ips"] == ["104.21.10.5"]
+        assert res["is_behind_cdn"] is True
+
+    with patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}), \
+         patch(
+             "tools.enrich_domain.resolve_all",
+             return_value=[ipaddress.ip_address("2606:4700:4700::1111")],
+         ):
+        res6 = enrich_domain.execute(["ipv6.example.com"])
+        assert res6["is_behind_cdn"] is True
+
+
+def test_otx_execute_uses_cache_and_succeeds(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("OTX_API_KEY", "dummy-otx-key")
+    q_file = tmp_path / "quotas.json"
+    monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(q_file))
+    monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(q_file) + ".lock")
+
+    with patch("tools.otx.get_cached_response", return_value=None), \
+         patch("tools.otx.set_cached_response") as mock_set_cache, \
+         patch("urllib.request.urlopen") as mock_urlopen:
+        fake_resp = MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.read.return_value = json.dumps(
+            {"pulse_info": {"count": 1, "pulses": [{"tags": ["scanner"]}]}}
+        ).encode("utf-8")
+        mock_urlopen.return_value = fake_resp
+
+        res = otx.execute(["domain", "example.com", "93.184.216.34", True], timeout=5)
+        assert res["status"] == "success"
+        assert res["pulse_count"] == 1
+        mock_set_cache.assert_called_once()
+
+
+def test_runbook_and_web_search_limits():
+    with pytest.raises(ValidationError):
+        runbook.validate(["../../configs/policy"])
+
+    with pytest.raises(ValidationError, match="maximum length"):
+        web_search.validate(["A" * 600])
+
+
+# ==============================================================================
+# 6. Pipeline Guards, Nested Execution & MCP Payload Contract
+# ==============================================================================
+
+def test_enforce_max_output_and_read_limited_response():
+    big = {"stdout": "A" * 5000, "returncode": 0}
+    trimmed = _enforce_max_output(big, max_output=1024)
+    assert trimmed["truncated"] is True
+    assert len(trimmed["stdout"]) < 1100
+
+    big_json = {"results": [{"id": i, "data": "X" * 100} for i in range(50)]}
+    trimmed_json = _enforce_max_output(big_json, max_output=500)
+    assert trimmed_json["truncated"] is True
+    assert len(trimmed_json["results"]) == 20
+
+    stream = io.BytesIO(b"X" * 2048)
+    with pytest.raises(ValueError, match="exceeded maximum size"):
+        common_mod.read_limited_response(stream, max_bytes=1024)
+
+
+def test_all_status_tools_bypass_execution_slot():
+    expected_status_tools = {
+        "nmap_status",
+        "naabu_status",
+        "subfinder_status",
+        "nuclei_status",
+        "testssl_status",
+        "ffuf_status",
+        "gobuster_status",
+    }
+    assert expected_status_tools.issubset(NO_SLOT_TOOLS)
+
+
+def test_execute_nested_enforces_max_output_and_audit(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SKIP_VPN_ROUTE_CHECK", "1")
+    monkeypatch.setattr(common_mod, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(common_mod, "LOG_FILE", tmp_path / "logs" / "audit.jsonl")
+
+    fake_tool = MagicMock()
+    fake_tool.validate.return_value = ["1.1.1.1"]
+    fake_tool.execute.return_value = {"status": "success", "stdout": "Z" * 10000}
+
+    with patch("wrappers.executor.check_tool", return_value={"timeout": 10, "max_output": 256}), \
+         patch("wrappers.executor.get_tool", return_value=fake_tool):
+        res = execute_nested("shodan_ip", ["1.1.1.1"], timeout=10, parent_tool="enrich_ip")
+        assert res["truncated"] is True
+        assert len(res["stdout"]) < 350
+
+    audit_lines = (tmp_path / "logs" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(audit_lines) == 2
+    assert json.loads(audit_lines[0])["event"] == "nested_tool_start"
+    assert json.loads(audit_lines[0])["parent"] == "enrich_ip"
+
+
+def test_mcp_call_scanner_api_forwards_timeout_in_payload():
+    captured = {}
+
+    def fake_request(method, path, payload=None, timeout=40.0):
+        captured["method"] = method
+        captured["path"] = path
+        captured["payload"] = payload
+        captured["socket_timeout"] = timeout
+        return {"status": "success", "data": {}}
+
+    with patch.object(mcp_server, "_request", side_effect=fake_request):
+        mcp_server.call_scanner_api("bulk_dns", ["example.com"], timeout=200.0)
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/execute"
+    assert captured["payload"]["timeout"] == 200
+    assert captured["socket_timeout"] == 210.0

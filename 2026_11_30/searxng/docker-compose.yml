@@ -1,0 +1,61 @@
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/start-searxng.sh"]
+
+    dns:
+      - 172.30.0.2
+
+    mem_limit: 512m
+
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+
+    environment:
+      - SEARXNG_BASE_URL=http://searxng:8080/
+      - UWSGI_WORKERS=4
+      - UWSGI_THREADS=4
+
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    volumes:
+      - ./searxng:/etc/searxng:rw
+      - ./start-searxng.sh:/start-searxng.sh:ro
+
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.4
+      hermes-scanner:
+        aliases:
+          - searxng
+          - searxng-api
+
+    ports: []
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+
+  hermes-scanner:
+    external: true
+    name: hermes-scanner

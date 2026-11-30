@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Safe configuration & technology discovery wrapper for Nuclei with SSRF IP-pinning."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+
+from wrappers.common import atomic_write_json
+from wrappers.policy import check_tool
+from wrappers.validation import ValidationError, parse_and_validate_url, parse_literal
+
+JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
+
+ALLOWED_TAGS = {"tech", "ssl", "dns", "headers", "misconfig"}
+
+DEFAULT_TIMEOUT = 300
+
+WORKER_TEMPLATE = r'''
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+cfg = json.loads(__CFG_JSON__)
+
+job_file = cfg["job_file"]
+out_file = cfg["out_file"]
+nuclei_bin = cfg["nuclei_bin"]
+pinned_url = cfg["pinned_url"]
+host_header = cfg.get("host_header")
+sni_host = cfg.get("sni_host")
+tag_filter = cfg["tag_filter"]
+worker_timeout = int(cfg["worker_timeout"])
+
+start_time = time.time()
+
+
+def _atomic_save(path, payload):
+    parent = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".job_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            json.dump(payload, tf, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def update_status(status, err=None):
+    try:
+        with open(job_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["status"] = status
+        data["worker_pid"] = os.getpid()
+        data["elapsed_seconds"] = round(time.time() - start_time, 2)
+        if status in ("finished", "partial", "error"):
+            data["end_time"] = time.time()
+        if err:
+            data["error"] = str(err)
+        _atomic_save(job_file, data)
+    except Exception:
+        pass
+
+
+update_status("running")
+
+cmd = [
+    nuclei_bin,
+    "-u", pinned_url,
+    "-json-export", out_file,
+    "-silent",
+    "-tags", tag_filter,
+    "-severity", "info,low",
+    "-exclude-tags", "cve,rce,sqli,xss,lfi,ssrf,fuzz,dos,default-login",
+    "-rate-limit", "50",
+    "-bulk-size", "10",
+    "-concurrency", "5",
+    "-timeout", "5",
+]
+if host_header:
+    cmd.extend(["-H", f"Host: {host_header}"])
+if sni_host and pinned_url.startswith("https://"):
+    cmd.extend(["-sni", sni_host])
+
+try:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=worker_timeout,
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    update_status(
+        "partial",
+        err="Audit stopped at worker timeout after "
+        + str(worker_timeout)
+        + "s; collected findings kept",
+    )
+    sys.exit(0)
+except Exception as exc:
+    update_status("error", err=str(exc))
+    sys.exit(1)
+
+status = "finished" if proc.returncode == 0 else "error"
+err = None
+if proc.returncode != 0:
+    err = "nuclei exited with code " + str(proc.returncode) + ": " + (
+        (proc.stderr or "").strip()[-1500:] or "no output"
+    )
+update_status(status, err=err)
+'''
+
+
+def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
+    parsed = urllib.parse.urlsplit(raw_url)
+    hostname = parsed.hostname or ""
+    if parse_literal(hostname) is not None:
+        return raw_url, None
+
+    ip_obj = ipaddress.ip_address(pinned_ip)
+    ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
+    new_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urllib.parse.urlunsplit(
+        (parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+    return pinned_url, parsed.netloc
+
+
+def validate(args: list) -> list:
+    """Validate target and audit options with SSRF IP-pinning."""
+    if not isinstance(args, list) or len(args) not in {1, 2}:
+        raise ValidationError("Usage: nuclei_audit <target_host_or_url> [tag_filter]")
+
+    raw_target = str(args[0]).strip()
+    if not raw_target.startswith(("http://", "https://")):
+        target_url = f"https://{raw_target}"
+    else:
+        target_url = raw_target
+
+    norm_url, hostname, _, public_ips = parse_and_validate_url(target_url)
+    pinned_url, host_header = _pin_url(norm_url, public_ips[0])
+
+    tag_filter = "tech,ssl,headers"
+    if len(args) == 2:
+        requested_tags = [t.strip().lower() for t in str(args[1]).split(",")]
+        invalid = [t for t in requested_tags if t not in ALLOWED_TAGS]
+        if invalid:
+            raise ValidationError(
+                f"Unauthorized tags: {invalid}. Allowed tags: {sorted(list(ALLOWED_TAGS))}"
+            )
+        tag_filter = ",".join(requested_tags)
+
+    return [norm_url, pinned_url, host_header or "", hostname, tag_filter]
+
+
+def _find_nuclei() -> str:
+    return shutil.which("nuclei") or "/opt/tools/bin/nuclei"
+
+
+def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    if len(args) == 5:
+        display_url, pinned_url, host_header, clean_host, tag_filter = args
+    else:
+        display_url, pinned_url, host_header, clean_host, tag_filter = validate(list(args))
+
+    os.makedirs(JOBS_DIR, mode=0o775, exist_ok=True)
+
+    nuclei_bin = _find_nuclei()
+    if not os.path.isfile(nuclei_bin):
+        return {"status": "error", "error": f"nuclei binary not found: {nuclei_bin}"}
+
+    try:
+        policy_cfg = check_tool("nuclei_audit")
+        worker_timeout = int(policy_cfg.get("max_timeout", max(timeout, DEFAULT_TIMEOUT)))
+    except Exception:
+        worker_timeout = max(int(timeout), DEFAULT_TIMEOUT)
+
+    job_id = str(uuid.uuid4())
+    job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
+    out_file = os.path.join(JOBS_DIR, f"{job_id}.out")
+
+    sni_host = clean_host if parse_literal(clean_host) is None else None
+
+    job_meta = {
+        "job_id": job_id,
+        "tool": "nuclei_audit",
+        "target": display_url,
+        "pinned_url": pinned_url,
+        "clean_host": clean_host,
+        "tags": tag_filter,
+        "out_file": out_file,
+        "status": "queued",
+        "worker_pid": None,
+        "start_time": time.time(),
+        "end_time": None,
+        "elapsed_seconds": 0,
+        "error": None,
+    }
+
+    atomic_write_json(job_file, job_meta)
+
+    cfg = {
+        "job_file": job_file,
+        "out_file": out_file,
+        "nuclei_bin": nuclei_bin,
+        "pinned_url": pinned_url,
+        "host_header": host_header,
+        "sni_host": sni_host,
+        "tag_filter": tag_filter,
+        "worker_timeout": worker_timeout,
+    }
+
+    worker_script = WORKER_TEMPLATE.replace("__CFG_JSON__", repr(json.dumps(cfg)))
+
+    subprocess.Popen(
+        [sys.executable or "python3", "-c", worker_script],
+        close_fds=True,
+        start_new_session=True,
+    )
+
+    return {
+        "status": "accepted",
+        "job_id": job_id,
+        "message": (
+            f"Informational audit started for {display_url} "
+            f"(worker timeout {worker_timeout}s). Check status via nuclei_status."
+        ),
+        "target": display_url,
+        "tags": tag_filter,
+    }

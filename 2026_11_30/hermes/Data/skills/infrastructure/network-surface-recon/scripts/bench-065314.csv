@@ -1,0 +1,4 @@
+profile,phase,active,exit_ip,loc,rtt_ms,ttfb_ms,dl_mbps,ul_mbps
+awg_de.conf,NOT-APPLIED,awg_de.conf|104.28.197.9|DE|35.1|88.6,,,,,
+awg_de2.conf,NOT-APPLIED,awg_de2.conf|104.28.197.9|DE|42.0|88.7,,,,,
+awg_fr.conf,NOT-APPLIED,awg_fr.conf|104.28.211.192|FR|95.8|88.6,,,,,

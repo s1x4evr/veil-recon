@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Compute Shodan-compatible MurmurHash3 and MD5 for a remote target's favicon."""
+
+from __future__ import annotations
+
+import codecs
+import hashlib
+import ipaddress
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+import mmh3
+
+from wrappers.validation import (
+    ValidationError,
+    check_target,
+    validate_port,
+)
+
+DEFAULT_TIMEOUT = 15
+MAX_FAVICON_SIZE = 1024 * 1024  # 1 MB
+MAX_REDIRECTS = 3
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
+
+def _validate_single_url(raw_target: str) -> tuple[str, str, str]:
+    """Validate URL/host against SSRF and return (normalized_url, pinned_url, host_header)."""
+    target = raw_target.strip()
+    if not target.startswith(("http://", "https://")):
+        target = f"https://{target}"
+
+    parsed = urllib.parse.urlparse(target)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValidationError(f"Invalid target URL or host: {raw_target}")
+
+    ok, resolved_ips, error = check_target(hostname)
+    if not ok:
+        raise ValidationError(f"Target validation failed ({hostname}): {error}")
+    if not resolved_ips:
+        raise ValidationError(f"Host '{hostname}' has no validated public IP")
+
+    port = parsed.port
+    if port:
+        validate_port(port)
+
+    path = parsed.path
+    if not path or path == "/":
+        path = "/favicon.ico"
+
+    normalized = urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc, path, "", "", "")
+    )
+    pinned_ip = resolved_ips[0]
+    ip_obj = ipaddress.ip_address(pinned_ip)
+    ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
+    pinned_netloc = f"{ip_host}:{port}" if port else ip_host
+    pinned_url = urllib.parse.urlunparse(
+        (parsed.scheme, pinned_netloc, path, "", "", "")
+    )
+    return normalized, pinned_url, parsed.netloc
+
+
+def validate(args: list) -> list:
+    """Validate initial arguments. Usage: favicon_hash <url-or-host> [--insecure]"""
+    if not isinstance(args, list) or len(args) not in {1, 2}:
+        raise ValidationError("Usage: favicon_hash <url-or-host> [--insecure]")
+
+    insecure = False
+    if len(args) == 2:
+        if str(args[1]).strip() != "--insecure":
+            raise ValidationError("Unsupported flag (only --insecure is allowed)")
+        insecure = True
+
+    normalized_url, pinned_url, host_header = _validate_single_url(str(args[0]))
+    return [normalized_url, pinned_url, host_header, insecure]
+
+
+def _fetch_url(
+    url: str,
+    pinned_url: str,
+    host_header: str,
+    timeout: int,
+    insecure: bool = False,
+) -> tuple[bytes, str, str | None]:
+    """Fetch pinned URL without auto-redirects."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Host": host_header,
+    }
+
+    ctx = ssl.create_default_context()
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx.check_hostname = False  # pinned_url uses IP literal; certificate chain is still verified
+
+    req = urllib.request.Request(pinned_url, headers=headers)
+
+    class _StopRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_StopRedirect, urllib.request.HTTPSHandler(context=ctx))
+
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            data = resp.read(MAX_FAVICON_SIZE + 1)
+            return data, content_type, None
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            location = exc.headers.get("Location")
+            if location:
+                next_url = urllib.parse.urljoin(url, location)
+                return b"", "", next_url
+        raise
+
+
+def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Download favicon following safe redirects and compute cryptographic hashes."""
+    if len(args) == 4:
+        current_url, current_pinned, current_host, insecure = args
+    else:
+        current_url, current_pinned, current_host, insecure = validate(list(args))
+
+    history = [current_url]
+
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            data, content_type, redirect_target = _fetch_url(
+                current_url,
+                current_pinned,
+                current_host,
+                timeout=timeout,
+                insecure=bool(insecure),
+            )
+
+            if redirect_target:
+                current_url, current_pinned, current_host = _validate_single_url(redirect_target)
+                history.append(current_url)
+                continue
+
+            if len(data) > MAX_FAVICON_SIZE:
+                return {
+                    "status": "error",
+                    "target_url": current_url,
+                    "error": "Favicon exceeds maximum allowed size (1 MB)",
+                }
+
+            if not data:
+                return {
+                    "status": "error",
+                    "target_url": current_url,
+                    "error": "Empty response received (0 bytes)",
+                }
+
+            b64_encoded = codecs.encode(data, "base64")
+            shodan_mmh3 = mmh3.hash(b64_encoded)
+            md5_hash = hashlib.md5(data).hexdigest()
+            sha256_hash = hashlib.sha256(data).hexdigest()
+
+            return {
+                "status": "success",
+                "target_url": current_url,
+                "initial_target": history[0],
+                "redirect_chain": history if len(history) > 1 else None,
+                "hostname": urllib.parse.urlparse(current_url).hostname,
+                "content_type": content_type,
+                "size_bytes": len(data),
+                "shodan_hash": shodan_mmh3,
+                "md5": md5_hash,
+                "sha256": sha256_hash,
+                "queries": {
+                    "shodan": f"http.favicon.hash:{shodan_mmh3}",
+                    "censys": f'services.http.response.favicons.md5_hash: "{md5_hash}"',
+                    "fofa": f'icon_hash="{shodan_mmh3}"',
+                },
+            }
+
+        return {
+            "status": "error",
+            "target_url": current_url,
+            "error": f"Exceeded maximum redirect limit ({MAX_REDIRECTS})",
+        }
+
+    except urllib.error.HTTPError as exc:
+        return {
+            "status": "error",
+            "target_url": current_url,
+            "error": f"HTTP {exc.code}: {exc.reason}",
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "target_url": current_url,
+            "error": str(exc),
+        }

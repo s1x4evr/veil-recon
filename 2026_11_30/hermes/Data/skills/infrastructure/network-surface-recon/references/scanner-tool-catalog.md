@@ -1,0 +1,132 @@
+# Scanner MCP Tool Catalog (`v1.30.0` / `fix×8` — 70 Tools)
+
+Эталонный справочник инструментов MCP-сервера `scanner` (`http://scanner:8081/mcp`), сверенный с актуальным кодом `scanner_mcp/server.py` (70 `@mcp.tool()` слотов).
+
+## Правила вызова (Call Conventions)
+1. **Слот исполнения и параллелизм:** активные сканеры и зонды занимают глобальный однопоточный слот `locks/execution.lock`. **20 инструментов исключены из слота** (`nmap_status`, `naabu_status`, `subfinder_status`, `nuclei_status`, `testssl_status`, `ffuf_status`, `gobuster_status`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `enrich_ip`, `enrich_domain`, `enrich_cve`, `cve_enrich`, `bulk_ip`, `bulk_dns`, `api_limits`, `speedtest`, `web_search`) — их можно вызывать во время работы долгого **фонового** скана. При **foreground**-вызове сервер сериализует всех, включая этот список; `gateway_*` в список не входят и всегда ждут foreground-очередь (`ORCHESTRATION-MAP.md` §4.2). `vpn_ctl` — внутренний модуль, не MCP-инструмент.
+2. **Пять групп сигнатур:**
+   - **Без параметров (`0` args):** `scanner_health`, `gateway_status`, `gateway_profiles`, `gateway_check`.
+   - **Только именованные параметры:** `nmap`, `nmap_status`, `job_status`, `jarm`, `speedtest`, `browser_fetch`, `web_search`, `otx`, `bulk_dns`, `bulk_ip`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `gateway_switch`, `gateway_rotate`.
+   - **Именованные параметры + fallback `args=[...]`:** остальные синхронные инструменты + `testssl`, `ffuf` (предпочитай именованные: `target=`, `url=`, `domain=`, `ip=`, `cve_id=`, `email=`; у `gateway_switch`/`gateway_rotate` параметра `args` нет).
+   - **Гибридная диспетчеризация (`usql`):** именованный путь активен только при передаче всех 4 ключей `driver`, `host`, `port`, `user` (`password`/`database`/`query` необязательны); иначе используется `args` с разбиением `args[0]` по пробелам.
+   - **Только позиционный список `args=[...]`:** `naabu`, `naabu_status`, `subfinder`, `subfinder_status`, `nuclei_audit`, `nuclei_status`, `gobuster`, `gobuster_status`, `testssl_status`, `ffuf_status`, `api_limits`.
+3. **Окно `06_awg_swe_no_WARP.conf`:** перед любым запуском `naabu`, `nmap`, `usql` или не-HTTP проверок в `service_fingerprint` / `network(action="check")` обязательно переключай шлюз с WARP на чистый L3-профиль `06_awg_swe_no_WARP.conf` (с возвратом на `01_awg_fr.conf` после завершения).
+4. **Серверный TTL-кэш OSINT (`api_cache`):** `shodan_ip`, `virustotal`, `abuseipdb_check`, `otx`, `censys_view`, `censys_search` проверяют SQLite-кэш **до** списания квоты. Ответ из кэша содержит `"cached": true`, `cache_age_seconds`, `cache_ttl_remaining`, не тратит квоту и при публикации маркируется как **`HISTORICAL`**. Негативные/ошибочные ответы кэшируются укороченно (`min(cache_ttl, 21600)` или `86400`). Обход кэша (`--no-cache`) через MCP доступен только в `virustotal(args=["<target>", "full", "--no-cache"])`.
+
+---
+
+### 1. Здоровье, очереди, поллеры и пакетный триаж
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `scanner_health` | `scanner_health()` | — | Проверка доступности внутреннего API сканера (`GET /health`); состояние `execution.lock` не отображает. |
+| `job_status` | `job_status(job_id: str)` | `job_id` | Универсальный опрос статуса очереди `/submit` и raw-фолбэк для `/opt/data/scanner/jobs/<uuid>.json`. |
+| `nmap_status` | `nmap_status(job_id: str)` | `job_id` | Опрос задания `nmap` по UUID; отдаёт `status`, `ports`, хосты; при мёртвом воркере переводит задание в `status: error` (`Nmap worker exited unexpectedly without finalizing job state.`). Вне слота исполнения. |
+| `naabu_status` | `naabu_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `naabu`; при `>50` открытых портов добавляет `warning` о раннем SYN-ACK/рефлекторе Cloudflare WARP и повторной проверке на `06_awg_swe_no_WARP.conf`. Вне слота исполнения. |
+| `subfinder_status` | `subfinder_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `subfinder` (фактический статус скана в поле `job_status`). Вне слота исполнения. |
+| `nuclei_status` | `nuclei_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `nuclei_audit` (timeout опроса 100 с); поддерживает `status: partial`. Вне слота исполнения. |
+| `testssl_status` | `testssl_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `testssl` (протоколы, шифры, уязвимости). Вне слота исполнения. |
+| `gobuster_status` | `gobuster_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `gobuster`; до инициализации воркера `status: queued`, частичный результат — `partial`. Вне слота исполнения. |
+| `ffuf_status` | `ffuf_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `ffuf` (в URL задания обязателен маркер `FUZZ`); частичный результат — `partial`. Вне слота исполнения. |
+| `bulk_ip` | `bulk_ip(ips: list[str])` | `ips` | Параллельный триаж до 50 IPv4/IPv6 (BGPView, AbuseIPDB, abuse.ch). Всегда возвращает `"vt_checked": false`. |
+| `bulk_dns` | `bulk_dns(domains: list[str])` | `domains` | Параллельный DNS-резолвинг до 100 доменов (IDNA + фильтрация непубличных IP). |
+| `api_limits` | `api_limits(args: list[str] = None)` | — | Проверка остатка суточных/месячных квот (Censys, VT, AbuseIPDB и др.). |
+
+---
+
+### 2. Сеть, DNS и TLS
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `network` | `network(action="ip"\|"check", host=None, port=None)` | — | `action="ip"` — внешний egress IP сканера; `action="check"` — TCP-коннект (`reachable`). |
+| `dns` | `dns(target: str, record_type: str = "A")` | `target` | Forward DNS (`A`, `AAAA`, `MX`, `TXT`, `NS`, `CNAME`, `SOA`) или `PTR` по IP. Фильтрует непубличные IP **только для `A`/`AAAA`**; остальные типы возвращаются дословно. Один тип за вызов. |
+| `doh_dns` | `doh_dns(domain: str, record_type: str = "A")` | `domain` | DNS over HTTPS через Cloudflare (`A`, `AAAA`, `MX`, `TXT`, `NS`, `SOA`, `CNAME`). Возвращает raw-ответ без фильтрации приватных IP. |
+| `dnsx` | `dnsx(domain: str)` | `domain` | Мультизапрос всех базовых DNS-записей домена за один вызов с фильтрацией непубличных IP. |
+| `jarm` | `jarm(host: str, port: int = 443)` | `host` | Активный TLS-отпечаток JARM (62-символьный хэш). При обрывах через WARP повторять на `06_awg_swe_no_WARP`. |
+| `speedtest` | `speedtest(download_bytes=15000000, upload_bytes=5000000)` | — | Замер пропускной способности (Mbps) и TTFB до Cloudflare (диапазон `1_000_000`–`50_000_000` байт). |
+
+---
+
+### 3. Реестры, WHOIS и пассивный OSINT
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `rdap` | `rdap(target: str)` | `target` | Регистрационные данные домена/IP по RFC 7480 (регистратор, CIDR, abuse-контакты). |
+| `whois` | `whois(target: str)` | `target` | Классический WHOIS (`.ru`, `.рф`, `.su`, gTLD, IP-блоки) с дедлайном и RIPE-фолбэком. |
+| `bgpview` | `bgpview(target: str)` | `target` | ASN, организация, страна и CIDR-префикс для IP или домена. |
+| `shodan_ip` | `shodan_ip(target: str)` | `target` | Пассивный профиль хоста из Shodan InternetDB (порты, CPE, CVE, теги). Серверный кэш TTL `86400 с` (24 ч). |
+| `shodan_ctl` | `shodan_ctl(domain: str)` | `domain` | Поиск поддоменов через Certificate Transparency логи Shodan. |
+| `shodan_cve` | `shodan_cve(cve_id: str)` | `cve_id` | Метрики CVE (CVSS, EPSS, наличие в CISA KEV). |
+| `crtsh` | `crtsh(domain: str)` | `domain` | Поиск сертификатов и поддоменов в `crt.sh`. |
+| `rapiddns` | `rapiddns(target: str)` | `target` | Обратный поиск co-hosted доменов по IP или перечисление поддоменов. |
+| `robtex_ip` | `robtex_ip(target: str)` | `target` | BGP-маршруты, GeoIP и пассивный rDNS через Robtex. |
+| `hackertarget_reverse` | `hackertarget_reverse(target: str)` | `target` | Поиск соседей на общем IP (Shared Hosting, резервный источник, лимит 50/день). |
+| `theharvester` | `theharvester(domain: str, source="duckduckgo,hackertarget", limit=50)` | `domain` | Сбор email/хостов (`PROFILES`: `passive_surface`, `full_passive`, `search_only`; `limit`: `50..1000`; срез `MAX_RETURNED_HOSTS=100`, `MAX_RETURNED_EMAILS=30` + флаг `truncated`; Subdomain Takeover через legacy `args=["<domain>", "<src>", "300", "--takeover"]`). |
+| `web_search` | `web_search(query: str, max_results: int = 10)` | `query` | Метапоиск через локальный SearXNG (`max_results` усекается до `1..30`, длина запроса `<= 512` символов, встроенный rate-limit `2.5 с` между вызовами). |
+
+---
+
+### 4. Threat Intelligence и утечки
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `virustotal` | `virustotal(target: str, full: bool = False)` | `target` | Репутация домена/IP/хэша по VT v3 (rate-limit ~4 req/min). Кэш TTL `86400 с`; обход кэша только через `args=["<target>", "full", "--no-cache"]`. |
+| `abuseipdb_check` | `abuseipdb_check(target: str)` | `target` | Проверка Abuse Confidence Score и категорий жалоб по IP. Серверный кэш TTL `43200 с` (12 ч). |
+| `abuse_ch` | `abuse_ch(target: str, service: str = "auto")` | `target` | Проверка по базам ThreatFox (`threatfox`), URLhaus (`urlhaus`), MalwareBazaar (`malwarebazaar`). |
+| `otx` | `otx(target: str, section: str = "auto")` | `target` | Пульсы угроз AlienVault OTX с агрегацией `top_tags`. Серверный кэш TTL `21600 с` (6 ч; обход кэша из MCP недоступен). |
+| `urlscan` | `urlscan(query_or_url: str, action: str = "auto")` | `query_or_url` | Поиск (`search`) или отправка URL (`submit`) в URLScan.io. |
+| `censys_view` | `censys_view(target: str)` | `target` | Просмотр сервисов/TLS хоста в Censys Platform API (1 кредит; проверять `api_limits`). Кэш TTL `604800 с` (7 сут). |
+| `censys_search` | `censys_search(query: str)` | `query` | Поисковый пивотинг Censys (1 кредит). Кэш TTL `86400 с` (24 ч). |
+| `email_harvest` | `email_harvest(url: str)` | `url` | Извлечение публичных email-адресов со страниц сайта. |
+| `email_breach_check` | `email_breach_check(email: str)` | `email` | Проверка email по публичным базам утечек (выдерживать паузу ~60с между вызовами). |
+
+---
+
+### 5. Веб-разведка, активные зонды и БД
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `curl` | `curl(url: str, head_only: bool = False, headers: list[str] = None)` | `url` | HTTP/HTTPS-запрос с IP-пиннингом (`--resolve`), до 10 заголовков `-H` (`<=1024` байт, `proxy-*` запрещены), без авто-редиректов. |
+| `httpx` | `httpx(target: str, ports: str = None, headers: list[str] = None)` | `target` | Зондирование веб-технологий, кодов ответа и TLS-сертификатов (1 хост за вызов). |
+| `browser_fetch` | `browser_fetch(url: str, wait_selector: str = "")` | `url` | Рендер страницы в изолированном Chromium (DOM, антибот-статус, счётчики YM/GA). |
+| `html_artifacts` | `html_artifacts(url: str)` | `url` | Детерминированный парсер трекеров (YM/GA/GTM/VK), CMS-маркеров, телефонов и Schema.org. |
+| `favicon_hash` | `favicon_hash(target: str)` | `target` | Расчёт MurmurHash3 и MD5 фавиконки (поддерживает SNI, редиректы и self-signed TLS). |
+| `wafw00f` | `wafw00f(url: str)` | `url` | Идентификация WAF перед веб-приложением. |
+| `katana` | `katana(url: str, depth: int = 2)` | `url` | Краулинг ссылок и эндпоинтов веб-приложения (глубина 1–3). |
+| `service_fingerprint` | `service_fingerprint(host: str, ports: str)` | `host`, `ports` | Снятие версий сервисов и баннеров (`nmap -sT -sV -Pn`). Для не-HTTP портов нужен `06_awg_swe_no_WARP`. |
+| `usql` | `usql(driver, host, port, user, password=None, database=None, query=None)` | `driver`, `host`, `port`, `user` | Проверка подключения и метаданных СУБД (`mysql`, `postgres`, `mssql`, `clickhouse`, `oracle`). |
+
+---
+
+### 6. Мета-агрегаторы
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `enrich_ip` | `enrich_ip(ip: str)` | `ip` | Параллельный сводный профиль IP (Shodan, AbuseIPDB, RDAP, abuse.ch, VT) с полем `sources_status`. |
+| `enrich_domain` | `enrich_domain(domain: str)` | `domain` | Сводный профиль домена (RDAP, crt.sh, RapidDNS, theHarvester) с детектом Cloudflare. |
+| `enrich_cve` | `enrich_cve(cve_id: str = None, cve_ids: list[str] = None)` | `cve_id` / `cve_ids` | Приоритизация CVE по CVSS, FIRST EPSS и CISA KEV. |
+| `cve_enrich` | `cve_enrich(cve_id: str)` | `cve_id` | Прямой запрос вероятности эксплуатации EPSS из FIRST.org. |
+
+---
+
+### 7. Асинхронные фоновые сканеры (7 инструментов)
+| Инструмент | Сигнатура запуска | Сигнатура опроса | Особенности и ограничения |
+| :--- | :--- | :--- | :--- |
+| `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. **Требует `06_awg_swe_no_WARP`.** |
+| `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `vulscan`, `full-ports`, `ids-audit`. **Требует `06_awg_swe_no_WARP`.** |
+| `subfinder` | `subfinder(args=["domain.com"])` | `subfinder_status(args=["<uuid>"])` | Пассивное перечисление поддоменов (`subfinder` + `findomain`). |
+| `nuclei_audit` | `nuclei_audit(args=["url", "tech,ssl,headers"])` | `nuclei_status(args=["<uuid>"])` | Безопасный аудит конфигураций (`tech`, `ssl`, `dns`, `headers`, `misconfig`) с IP-пиннингом и SNI. |
+| `testssl` | `testssl(target="host", port=443)` | `testssl_status(args=["<uuid>"])` | Глубокий аудит TLS/SSL (протоколы, шифры, уязвимости). |
+| `gobuster` | `gobuster(args=["dir\|dns\|vhost", "target", ...])` | `gobuster_status(args=["<uuid>"])` | Перебор директорий (`--force`), DNS (`--check-cname`, `--wildcard`) и vhost по встроенным SecLists (`/opt/tools/wordlists/seclists`). |
+| `ffuf` | `ffuf(url="https://host/FUZZ", wordlist=None)` | `ffuf_status(args=["<uuid>"])` | Фаззинг путей/параметров с обязательным маркером `FUZZ` в URL. |
+
+---
+
+### 8. Локальные файлы, EASM-база и управление VPN-шлюзом
+| Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
+| :--- | :--- | :--- | :--- |
+| `gitleaks` | `gitleaks(target_path: str)` | `target_path` | Поиск утечек секретов (`--redact`) строго в корнях `/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner` (симлинки и `/tmp` запрещены). |
+| `exiftool` | `exiftool(file_path: str)` | `file_path` | Извлечение метаданных файлов строго в корнях `/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools` (симлинки и `/tmp` запрещены). |
+| `asset_manage` | `asset_manage(action, target=None, asset_type=None, ownership=None, lifecycle=None, event_ids=None, notes=None, limit=100)` | `action` | Управление EASM-реестром (`upsert`, `get`, `list`, `set_ownership`, `set_lifecycle`, `ack`; `asset_type` ∈ `domain\|subdomain\|ip\|url\|dns_record`; параметр `notes`, потолок `limit=100`). |
+| `asset_snapshot` | `asset_snapshot(target, source_tool, payload, asset_type=None, ownership=None)` | `target`, `source_tool`, `payload` | Сохранение нормализованного снимка в SQLite и расчёт дельта-событий; `asset_type`/`ownership` по умолчанию `None` и выводятся по цели (`server.py:1321-1351`, `wrappers/storage.py:244-247`). |
+| `asset_diff` | `asset_diff(target=None, include_acknowledged=False, limit=50)` | — | Выборка событий изменений поверхности атак (новые порты, поддомены, смена DNS/TLS). |
+| `get_runbook` | `get_runbook(name: str = None)` | — | Получение декларативного YAML-контракта (`domain-baseline`, `delta-watch`, `ip-triage`); без `name` возвращает список всех контрактов. |
+| `gateway_status` | `gateway_status()` | — | Текущий профиль AmneziaWG, `exit_ip`, локация, RTT и `uptime_sec`. |
+| `gateway_profiles` | `gateway_profiles()` | — | Список всех профилей шлюза и их состояние. |
+| `gateway_switch` | `gateway_switch(profile: str, confirm_token: str = None)` | `profile` | Переключение профиля шлюза (требует `CNF-...` токен; только именованные параметры). |
+| `gateway_rotate` | `gateway_rotate(confirm_token: str = None)` | — | Ротация на следующий здоровый профиль (требует `CNF-...` токен; только именованные параметры). |
+| `gateway_check` | `gateway_check()` | — | Принудительная проверка handshake и связности активного туннеля. |
