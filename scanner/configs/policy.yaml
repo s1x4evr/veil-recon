@@ -1,3 +1,9 @@
+# SC-11: vpn_required: true обязателен для каждого инструмента с внешним egress: при
+# падении туннеля WARP/amneziaWG запрос иначе уходит напрямую с реальным IP хоста
+# (утечка идентичности оператора + обход egress-политики vpn-gateway).
+# false остаётся только у локальных инструментов: *_status (читают локальные job-
+# файлы), asset_*, get_runbook, api_limits, exiftool, gitleaks (файловая работа) и
+# vpn_ctl (обращение к vpn-gateway внутри внутренней сети, не внешний egress).
 tools:
 
   curl:
@@ -5,7 +11,7 @@ tools:
     timeout: 30
     max_timeout: 60
     max_output: 262144
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   network:
@@ -13,7 +19,7 @@ tools:
     timeout: 10
     max_timeout: 30
     max_output: 65536
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   nmap:
@@ -53,7 +59,7 @@ tools:
     timeout: 120
     max_timeout: 240
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   subfinder_status:
@@ -85,7 +91,7 @@ tools:
     timeout: 60
     max_timeout: 120
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   virustotal:
@@ -93,7 +99,7 @@ tools:
     timeout: 30
     max_timeout: 60
     max_output: 262144
-    vpn_required: false
+    vpn_required: true
     risk: low
     cache_ttl: 86400
 
@@ -118,7 +124,7 @@ tools:
     timeout: 15
     max_timeout: 30
     max_output: 65536
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   naabu:
@@ -337,7 +343,7 @@ tools:
     timeout: 20
     max_timeout: 400
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   rdap:
@@ -345,7 +351,7 @@ tools:
     timeout: 20
     max_timeout: 300
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   enrich_ip:
@@ -353,7 +359,7 @@ tools:
     timeout: 30
     max_timeout: 600
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   enrich_domain:
@@ -361,7 +367,7 @@ tools:
     timeout: 40
     max_timeout: 600
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   enrich_cve:
@@ -369,7 +375,7 @@ tools:
     timeout: 30
     max_timeout: 600
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   html_artifacts:
@@ -377,7 +383,7 @@ tools:
     timeout: 30
     max_timeout: 600
     max_output: 524288
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   web_search:
@@ -481,7 +487,7 @@ tools:
     timeout: 30
     max_timeout: 60
     max_output: 65536
-    vpn_required: false
+    vpn_required: true
     risk: low
 
   asset_manage:

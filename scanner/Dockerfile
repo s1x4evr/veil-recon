@@ -19,14 +19,32 @@ ARG JARM_GO_VERSION=0.0.7
 ARG FFUF_VERSION=2.3.0
 ARG GITLEAKS_VERSION=8.30.1
 
+# SC-18: testssl.sh в upstream НЕ имеет ни одного тега (проверено
+# `git ls-remote --tags https://github.com/drwetter/testssl.sh.git` — пусто).
+# Есть только ветки `3.2` и `3.3dev`; HEAD `3.3dev` на момент пиннинга:
+#   f14f6610b86fa76735ec935a9b9d165e1eec51ee (2026-11-25, PR #3234).
+# Пиннинг — полным коммитом, клонирование `--depth 1` по SHA (тега нет).
+ARG TESTSSL_REF=f14f6610b86fa76735ec935a9b9d165e1eec51ee
+
+# SC-02: шаблоны nuclei. Тег проверен через `git ls-remote --tags` и список релизов:
+# v10.4.7 опубликован 2026-08-03 — ближайший релиз до nuclei v3.11.1 (2026-08-08),
+# т.е. совместим с бинарником NUCLEI_VERSION, собранным ниже.
+ARG NUCLEI_TEMPLATES_VERSION=v10.4.7
+
 
 # ------------------------------------------------------------
 # Base system (bzip2 added for usql tar.bz2 extraction)
 # ------------------------------------------------------------
 
+# SC-01: bsdextrautils даёт /usr/bin/hexdump — без него testssl.sh падает на старте
+#   ("Fatal error: You need to install hexdump for this program to work").
+# DL3008: версии apt-пакетов намеренно не зафиксированы (см. reports/FIX_LOG.md,
+# раздел Batch 2, «осталось»): base image ubuntu:24.04 + пиннинги pip/бинарников.
+# hadolint ignore=DL3008
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
+    bsdextrautils \
     curl \
     wget \
     git \
@@ -77,16 +95,19 @@ RUN python3 -m venv /opt/venv
 
 ENV PATH="/opt/venv/bin:${PATH}"
 
-RUN /opt/venv/bin/pip install --no-cache-dir "mcp[cli]>=1.28,<2"
+# SC-18 / SC-19: прямые Python-зависимости вынесены в requirements.txt и зафиксированы
+# точными версиями, снятыми с рабочего образа scanner-scanner:latest (`pip list`).
+# `beautifulsoup4` и `lxml` объявлены явно: раньше bs4 попадал в образ только как
+# транзитивная зависимость theHarvester, из-за чего обновление theHarvester ломало
+# tools/html_artifacts.py.
+COPY requirements.txt /opt/scanner/requirements.txt
 
-RUN pip install --no-cache-dir --upgrade \
-    pip \
-    setuptools \
-    wheel \
-    pyyaml \
-    mmh3 \
-    pytest \
-    wafw00f && \
+RUN /opt/venv/bin/pip install --no-cache-dir --upgrade \
+      pip==26.3 \
+      setuptools==84.2.1 \
+      wheel==0.48.0 && \
+    /opt/venv/bin/pip install --no-cache-dir \
+      --requirement /opt/scanner/requirements.txt && \
     ln -sf /opt/venv/bin/wafw00f /opt/tools/bin/wafw00f
 
 
@@ -94,10 +115,13 @@ RUN pip install --no-cache-dir --upgrade \
 # testssl.sh
 # ------------------------------------------------------------
 
-RUN git clone \
-    --depth 1 \
-    https://github.com/drwetter/testssl.sh.git \
-    /opt/tools/testssl && \
+# SC-18: клонирование по зафиксированному коммиту (тегов в репозитории нет).
+RUN set -eux; \
+    git init /opt/tools/testssl; \
+    git -C /opt/tools/testssl remote add origin https://github.com/drwetter/testssl.sh.git; \
+    git -C /opt/tools/testssl fetch --depth 1 origin "${TESTSSL_REF}"; \
+    git -C /opt/tools/testssl checkout --quiet --detach "${TESTSSL_REF}"; \
+    test "$(git -C /opt/tools/testssl rev-parse HEAD)" = "${TESTSSL_REF}"; \
     chmod -R 755 /opt/tools/testssl && \
     printf '#!/usr/bin/env bash\nexec /opt/tools/testssl/testssl.sh "$@"\n' > /opt/tools/bin/testssl && \
     chmod 755 /opt/tools/bin/testssl && \
@@ -256,6 +280,24 @@ RUN git clone \
 
 
 # ------------------------------------------------------------
+# nuclei templates (SC-02): бинарник nuclei был в образе, а шаблонов не было —
+# любая команда давала `[FTL] Could not run nuclei: no templates provided for scan`.
+# Шаблоны офлайн: tools/* передают -duc, обновления из сети не требуются.
+# .git удаляется — экономия ~25 МБ на слой.
+# ------------------------------------------------------------
+
+RUN set -eux; \
+    git clone \
+      --depth 1 \
+      --branch "${NUCLEI_TEMPLATES_VERSION}" \
+      https://github.com/projectdiscovery/nuclei-templates.git \
+      /opt/tools/nuclei-templates; \
+    rm -rf /opt/tools/nuclei-templates/.git; \
+    chmod -R a+rX,go-w /opt/tools/nuclei-templates; \
+    test -n "$(ls -A /opt/tools/nuclei-templates)"
+
+
+# ------------------------------------------------------------
 # Copy scanner framework
 # ------------------------------------------------------------
 
@@ -271,7 +313,13 @@ COPY scanner_mcp /opt/scanner/scanner_mcp
 # Bulletproof Tool verification
 # ------------------------------------------------------------
 
-RUN set -u; \
+# Проверка сборки закрывает SC-01 (hexdump + реальный запуск testssl), SC-02
+# (непустой каталог шаблонов nuclei) и SC-19 (прямые Python-зависимости импортируются).
+# pipefail требует bash (DL4006/SC3040) — SHELL возвращается к /bin/sh сразу после слоя,
+# чтобы HEALTHCHECK/CMD работали ровно так же, как до правки.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN set -euo pipefail; \
     echo "=== Checking Installed Tools ==="; \
     TOOLS="theHarvester findomain subfinder httpx dnsx naabu katana gobuster nuclei nmap usql jarm jarmscan ffuf gitleaks wafw00f testssl exiftool"; \
     for tool in $TOOLS; do \
@@ -282,7 +330,25 @@ RUN set -u; \
             exit 1; \
         fi; \
     done; \
+    command -v hexdump >/dev/null 2>&1 || { echo "[FAIL] hexdump is missing (bsdextrautils not installed)"; exit 1; }; \
+    hexdump -V >/dev/null; \
+    echo "[OK] hexdump: $(hexdump -V 2>&1 | head -n 1)"; \
+    /opt/tools/bin/testssl --help >/dev/null 2>&1 \
+      || { echo "[FAIL] testssl --help exited non-zero (testssl.sh is broken)"; exit 1; }; \
+    echo "[OK] testssl --help"; \
+    test -d /opt/tools/nuclei-templates \
+      || { echo "[FAIL] /opt/tools/nuclei-templates is missing"; exit 1; }; \
+    NUCLEI_TPL_COUNT="$(find /opt/tools/nuclei-templates -type f -name '*.yaml' | wc -l)"; \
+    [ "${NUCLEI_TPL_COUNT}" -gt 1000 ] \
+      || { echo "[FAIL] nuclei-templates looks empty: ${NUCLEI_TPL_COUNT} yaml files"; exit 1; }; \
+    echo "[OK] nuclei-templates: ${NUCLEI_TPL_COUNT} yaml templates"; \
+    python3 -c 'import bs4, lxml, mcp, mmh3, pytest, yaml; import wafw00f' >/dev/null || \
+      { echo "[FAIL] required python packages are not importable"; exit 1; }; \
+    echo "[OK] python deps: bs4 lxml mcp mmh3 pytest yaml wafw00f"; \
     echo "=== ALL TOOLS VERIFIED SUCCESSFULLY ==="
+
+
+SHELL ["/bin/sh", "-c"]
 
 
 # ------------------------------------------------------------
@@ -310,6 +376,9 @@ RUN chmod 755 /usr/local/bin/start-scanner.sh
 
 WORKDIR /opt/scanner
 
+# DL3025: shell-форма нужна из-за `|| exit 1` — в JSON-форме shebang не нужен,
+# но без шелла не работает условие отбоя.
+# hadolint ignore=DL3025
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
 

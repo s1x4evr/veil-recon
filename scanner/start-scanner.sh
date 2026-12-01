@@ -72,18 +72,57 @@ echo "[scanner-init] resulting routes:"
 ip route
 
 # ------------------------------------------------------------
-# Start services as unprivileged user with ambient NET_RAW
-# (works cleanly under no-new-privileges:true without setcap)
+# Working directories (created while still root, then handed to uid 1001)
 # ------------------------------------------------------------
-
-echo "[scanner-init] dropping privileges to scanner (ambient +net_raw)"
 
 DATA_DIR="${SCANNER_DATA_DIR:-/opt/data/scanner}"
 SCANNER_HOME="$DATA_DIR/home"
 SCANNER_UID="$(id -u scanner)"
 SCANNER_GID="$(id -g scanner)"
+UPLOADS_DIR=/opt/data/uploads
 
-mkdir -p "$DATA_DIR" 2>/dev/null || true
+# SC-08/HM-05: каталоги нужны API и detached-worker'ам; `repos` — целевой корень
+# gitleaks (allowlist в wrappers/validation.py). Каталог создаёт root, затем
+# chown отдаёт их пользователю scanner (в compose добавлен CAP_CHOWN).
+mkdir -p \
+    "$DATA_DIR" \
+    "$DATA_DIR/jobs" \
+    "$DATA_DIR/locks" \
+    "$DATA_DIR/logs" \
+    "$DATA_DIR/emails" \
+    "$DATA_DIR/repos" \
+    "$SCANNER_HOME"
+
+if ! chown -R "$SCANNER_UID:$SCANNER_GID" "$DATA_DIR"; then
+    echo "[scanner-init] WARN: cannot chown $DATA_DIR to $SCANNER_UID:$SCANNER_GID (missing CAP_CHOWN?)"
+fi
+
+# HM-05: /opt/data/uploads — общий volume с hermes (uid 10000) и scanner (uid 1001).
+# sticky 1777 ставит bootstrap-networks.sh; здесь он только сохраняется (не ужесточается),
+# иначе обмен файлами между контурами ломается.
+if [ -d "$UPLOADS_DIR" ]; then
+    if ! chmod 1777 "$UPLOADS_DIR"; then
+        echo "[scanner-init] WARN: cannot keep mode 1777 on $UPLOADS_DIR"
+    fi
+    echo "[scanner-init] uploads dir: $(stat -c '%a %u:%g' "$UPLOADS_DIR")"
+else
+    echo "[scanner-init] WARN: $UPLOADS_DIR is not mounted (volume osint-uploads?)"
+fi
+
+# ------------------------------------------------------------
+# Start services as unprivileged user with ambient NET_RAW
+# (works cleanly under no-new-privileges:true without setcap)
+#
+# SC-08: ambient CAP_NET_RAW НЕ эквивалентен привилегированному запуску nmap.
+# nmap проверяет euid==0, поэтому под uid 1001 не работают профили, которым нужны
+# raw-сокеты/фингерпринтинг: `os` (-O) -> "TCP/IP fingerprinting ... requires root
+# privileges", `ids-audit` в режимах syn/fin/null/xmas (-sS/-sF/-sN/-sX) -> "You
+# requested a scan type which requires root privileges". Для них мало CAP_NET_RAW —
+# нужен запуск с euid=0 (отдельный привилегированный worker; setcap/setuid запрещены
+# no-new-privileges:true). `aggressive` (-A) проходит, но OS-детект внутри деградирован.
+# ------------------------------------------------------------
+
+echo "[scanner-init] dropping privileges to scanner (ambient +net_raw; nmap raw profiles unavailable)"
 
 export SCANNER_DATA_DIR="$DATA_DIR"
 export HOME="$SCANNER_HOME"
@@ -92,6 +131,9 @@ export LOGNAME="scanner"
 export XDG_CONFIG_HOME="$SCANNER_HOME/.config"
 export XDG_CACHE_HOME="$SCANNER_HOME/.cache"
 
+# SC2016: одинарные кавычки намеренны — скрипт внутри bash -c должен читать
+# SCANNER_DATA_DIR/HOME уже после setpriv, а не на этапе разбора родителем.
+# shellcheck disable=SC2016
 exec setpriv \
     --reuid="$SCANNER_UID" \
     --regid="$SCANNER_GID" \
@@ -107,7 +149,8 @@ mkdir -p \
     "$SCANNER_DATA_DIR/jobs" \
     "$SCANNER_DATA_DIR/locks" \
     "$SCANNER_DATA_DIR/logs" \
-    "$SCANNER_DATA_DIR/emails"
+    "$SCANNER_DATA_DIR/emails" \
+    "$SCANNER_DATA_DIR/repos"
 
 python3 -m api.server &
 API_PID=$!

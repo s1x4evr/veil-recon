@@ -28,9 +28,12 @@
 ### 2.2 `vpn-gateway/docker-compose.yml` (VG-01, VG-02, VG-03, VG-09)
 - Блок `sysctls:`: `net.ipv4.ip_forward=1`, `net.ipv4.conf.all.src_valid_mark=1`,
   `net.ipv6.conf.all.disable_ipv6=1`, `net.ipv6.conf.default.disable_ipv6=1`.
-- `cap_drop: ALL` + `cap_add: NET_ADMIN, NET_RAW, MODULE, SETUID, SETGID` (последние две — для `user=` у dnsmasq).
+- `cap_drop: ALL` + `cap_add: NET_ADMIN, NET_RAW, NET_BIND_SERVICE, SETUID, SETGID`
+  (SETUID/SETGID — для `user=`/`group=` у dnsmasq; `MODULE`/`SYS_MODULE` не добавлялись:
+  `amneziawg-go` работает в userspace). Проверено в рантайме: `CapEff=0x34c0` =
+  `setgid,setuid,net_bind_service,net_admin,net_raw` — `cap_module` отсутствует.
 - `VPN_API_TOKEN: "${VPN_API_TOKEN:?…}"` — fail-closed на уровне compose.
-- `VPN_SERVICE_HOSTS` (VG-08), `mem_limit: 128m`, `cpus: 0.5`, `pids_limit: 128`.
+- `VPN_SERVICE_HOSTS` (VG-08), `mem_limit: 256m`, `cpus: 1.0`, `pids_limit: 128`.
 
 ### 2.3 `vpn-gateway/scripts/entrypoint.sh` (VG-01, VG-04, VG-05, VG-06, VG-07, VG-09, VG-10)
 - `sysctl -w` заменён проверками: `ip_forward`/`src_valid_mark` ≠ 1 → `die` (fail-fast), IPv6 → WARN.
@@ -168,4 +171,186 @@ docker compose -p hermes    -f hermes/docker-compose.yml up -d          # нуж
 
 ## 7. Следующий батч
 
-Batch 2 — `scanner/` (по `reports/CODE_REVIEW_INFRA.md`): не запускался.
+Batch 2 — `scanner/` (по `reports/CODE_REVIEW_SCANNER.md`): **выполнен, см. вторую часть этого файла.**
+
+---
+
+# FIX_LOG — Batch 2 (scanner: Dockerfile, compose, entrypoint, policy)
+
+Дата: 2026-12-01. Ветка: `main` (репозиторий `~/scanner/work`).
+Основание: `reports/CODE_REVIEW_SCANNER.md` (SC-01…SC-19, X-01…X-06, HM-05).
+Диапазон: только слой сборки/запуска (`scanner/Dockerfile`, `scanner/docker-compose.yml`,
+`scanner/start-scanner.sh`, `scanner/configs/policy.yaml`, новые `scanner/requirements.txt`,
+`scanner/.env.example`) + микро-проверка `vpn-gateway/docker-compose.yml`.
+Python-код (`api/`, `wrappers/`, `tools/`, `tests/`) **не изменялся** — это Batch 3/4.
+
+## 1. Итог
+
+| Область | Файлы | Статус |
+|---|---|---|
+| Сборка | `scanner/Dockerfile`, `scanner/requirements.txt` (новый) | готово, образ пересобран (`scanner-scanner:latest`, 3.05 ГБ), build-verify зелёный |
+| Запуск | `scanner/docker-compose.yml`, `scanner/start-scanner.sh` | готово, контейнер поднимался, `/health` = 200, healthcheck OK |
+| Конфиг | `scanner/configs/policy.yaml` | готово: `vpn_required: true` у 49 инструментов, `false` только у 15 локальных |
+| Секреты | `scanner/.env.example` (новый) | готово, fail-closed на `VPN_API_TOKEN` |
+| Гигиена | `.gitignore` (+ `scanner/data/`) | готово |
+| vpn-gateway | `vpn-gateway/docker-compose.yml` | **правок не потребовалось** — файл уже в целевом состоянии (см. §3.1) |
+
+Инвариант синхронизации контракт: сигнатуры `@mcp.tool()` не менялись — счётчик инструментов
+по-прежнему **70** (`ast`-проверка из `AGENTS.md`), поэтому `scanner-tool-catalog.md` и
+`ORCHESTRATION-MAP.md` правки не требуют.
+
+## 2. Что изменено по существу
+
+### 2.1 `scanner/Dockerfile` (SC-01, SC-02, SC-18, SC-19)
+- **`bsdextrautils` в apt** → `/usr/bin/hexdump` (util-linux 2.39.3). Без него `testssl.sh` умирал
+  на старте: `Fatal error: You need to install hexdump for this program to work`.
+- **`testssl.sh` запинен коммитом**: `ARG TESTSSL_REF=f14f6610b86fa76735ec935a9b9d165e1eec51ee`.
+  Клон через `git init` + `git fetch --depth 1 origin <SHA>` + `git checkout --detach <SHA>` с
+  само-проверкой `test "$(git rev-parse HEAD)" = "$TESTSSL_REF"`.
+- **Добавлен слой nuclei-templates**: `ARG NUCLEI_TEMPLATES_VERSION=v10.4.7`,
+  `git clone --depth 1 --branch …` → `/opt/tools/nuclei-templates`, `.git` удалён, права `a+rX,go-w`.
+  Раньше бинарник `nuclei` был, шаблонов не было → `[FTL] Could not run nuclei: no templates provided for scan`.
+- **Python-зависимости вынесены в `requirements.txt`** и зафиксированы; `pip`/`setuptools`/`wheel`
+  тоже запинены (`26.3` / `84.2.1` / `0.48.0`). Порядок слоёв: сначала `requirements.txt`, затем
+  `theHarvester` — поэтому транзитивные зависимости theHarvester не перебивают наши пины
+  (в логах сборки: `Requirement already satisfied: beautifulsoup4 …`).
+- **Усилен build-verify** (`set -euo pipefail`, `SHELL ["/bin/bash", …]` только на этом слое,
+  затем возврат к `/bin/sh`): наличие и запуск `hexdump`, реальный `testssl --help`,
+  `find /opt/tools/nuclei-templates -name '*.yaml' | wc -l > 1000`, импорт
+  `bs4 lxml mcp mmh3 pytest yaml wafw00f`. Любой провал → сборка падает.
+- `HEALTHCHECK` помечен `hadolint ignore=DL3025` (shell-форма нужна из-за `|| exit 1`).
+
+### 2.2 `scanner/requirements.txt` (новый)
+Прямые зависимости с версиями, снятыми с рабочего образа (`pip list`), — на них 51 тест зелёный:
+`mcp[cli]==1.30.0`, `PyYAML==6.0.3`, `mmh3==5.3.1`, `pytest==9.2.0`, `wafw00f==2.4.2`,
+`beautifulsoup4==4.14.3`, `lxml==6.1.1`. Все 10 пинов (включая `pip/setuptools/wheel`) проверены
+на существование в PyPI: `curl https://pypi.org/pypi/<pkg>/<ver>/json` → `HTTP 200`.
+
+### 2.3 `scanner/docker-compose.yml` (SC-08, SC-10, SC-12, SC-26, HM-05, X-01/X-06)
+- `SCANNER_API_HOST: "127.0.0.1"` (было `0.0.0.0`) + явный `SCANNER_API_URL: http://127.0.0.1:8080`.
+  `/execute` без аутентификации больше не доступен всему `vpn-gate_vpn-internal`; MCP (`:8081`) наружу.
+- `VPN_API_TOKEN: "${VPN_API_TOKEN:?VPN_API_TOKEN is required (see scanner/.env.example)}"` — fail-closed.
+- `SEARXNG_URL: "${SEARXNG_URL:-http://searxng:8080/search}"`,
+  `BROWSER_API_URL: "${BROWSER_API_URL:-http://browser:3000}"`.
+- `cap_add: + CHOWN` — без него `start-scanner.sh` не может отдать каталоги uid 1001.
+  Комментарий у `NET_RAW` исправлен: ambient-возможность **не** делает `nmap` привилегированным
+  (nmap проверяет `euid == 0`).
+- Volume `osint-uploads:/opt/data/uploads` + верхнеуровневый блок `volumes: osint-uploads: external: true`.
+- Файл теперь заканчивается переводом строки (устранён `yamllint new-line-at-end-of-file`).
+
+### 2.4 `scanner/.env.example` (новый)
+Только ключи, без значений: обязательный `VPN_API_TOKEN` (+ `openssl rand -hex 32`), шесть
+threat-intel ключей, опциональные `SEARXNG_URL`/`BROWSER_API_URL`, и явное предупреждение о
+байпасах `SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK` (в продовом контуре не задаются).
+
+### 2.5 `scanner/start-scanner.sh` (SC-08, HM-05)
+- Каталоги создаются **до** сброса привилегий (от root) и отдаютcя uid/gid `scanner`
+  (`chown -R`, с WARN если CAP_CHOWN нет): `jobs`, `locks`, `logs`, `emails`, **`repos`**
+  (целевой корень `gitleaks` из allowlist), `home`.
+- `/opt/data/uploads`: `chmod 1777` (сохранение sticky-режима общего volume, ужесточения нет) +
+  лог `stat -c '%a %u:%g'`; если volume не примонтирован — WARN, не падение.
+- Комментарий о `CAP_NET_RAW` переписан честно: под uid 1001 недоступны `os` (`-O`) и
+  `ids-audit` в режимах `syn/fin/null/xmas` (`-sS/-sF/-sN/-sX`) — нужен `euid=0`.
+- `shellcheck disable=SC2016` для `bash -c '…'` (одинарные кавычки намеренны).
+
+### 2.6 `scanner/configs/policy.yaml` (SC-11)
+`vpn_required: false → true` для 13 инструментов с внешним egress: `curl`, `network`, `subfinder`,
+`crtsh`, `virustotal`, `email_breach_check`, `abuse_ch`, `rdap`, `enrich_ip`, `enrich_domain`,
+`enrich_cve`, `html_artifacts`, `speedtest`. Итог: **49 `true` / 15 `false`**.
+`false` остались только локальные: 7 `*_status`, `api_limits`, `exiftool`, `gitleaks`, `vpn_ctl`,
+`asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`. В начале блока — комментарий с
+критерием (внешний egress → обязателен VPN).
+
+### 2.7 `.gitignore`
+Добавлен `scanner/data/` — рантайм-состояние контейнера (`jobs/locks/logs/quotas.json.lock`,
+`scanner/logs/audit.jsonl`), которое после пробного запуска попадало в `git status` как untracked.
+
+## 3. Отклонения от плана (с доказательной базой)
+
+| # | План | Факт | Обоснование |
+|---|---|---|---|
+| 1 | vpn-gateway: убрать `MODULE`/`SYS_MODULE`, поднять до `256m`/`1.0` | **в HEAD (`038c175`) уже так**; `git status` по файлу пуст | `cap_add: NET_ADMIN, NET_RAW, NET_BIND_SERVICE, SETUID, SETGID` (без `MODULE`), `mem_limit: 256m`, `cpus: 1.0`. Проверено рантаймом: `CapEff=0x34c0` без `cap_module`, `dnsmasq started … as dnsmasq:nogroup`. В §2.2 этого файла были устаревшие значения (`MODULE`, `128m`/`0.5`) — исправлено |
+| 2 | запинить testssl.sh тегом | **тегов в upstream нет вообще**: `git ls-remote --tags https://github.com/drwetter/testssl.sh.git` → пусто | пин полным коммитом `f14f6610b86fa76735ec935a9b9d165e1eec51ee` (ветка `3.3dev`, 2026-11-25). Придумывать несуществующий тег `v3.2.x` не стали |
+| 3 | взять свежие nuclei-templates | взят **`v10.4.7`** (2026-08-03), а не latest `v10.5.3` (2026-11-27) | совместимость с запиненным `nuclei v3.11.1` (2026-08-08): шаблоны должны грузиться тем же рантаймом. Проверено: `nuclei -templates … -tl` → **13101** шаблонов без ошибок |
+| 4 | SC-12: закрыть `0.0.0.0` | закрыто **только на уровне compose**; дефолт `0.0.0.0` в `api/server.py` не тронут | Python-код вне диапазона Batch 2. Риск остаётся при запуске без compose → §5.1 |
+| 5 | «в образе нет `vulners.nse`» | **`vulners.nse` в образе есть**: `/usr/share/nmap/scripts/vulners.nse`, 7077 байт, `nmap --script-help vulners` грузит его (`Categories: vuln safe external`) | отсутствует только **`vulscan`** (сторонний NSE, в Ubuntu не поставляется): `ls /usr/share/nmap/scripts/vulscan` → No such file. Значит в Batch 3 удалять надо `vulscan`, а `vulners` оставлять |
+| 6 | SC-26: вынести URL searxng/browser из кода | заданы как env в compose; хардкод-дефолты в `tools/web_search.py`/`tools/browser.py` остались | правка Python — Batch 3/4; env уже переопределяет значения, проверено `compose config` |
+| 7 | fail-closed `VPN_API_TOKEN` | ломает не только `up`, но и `stop`/`down`/`exec` без токена | ожидаемо и безопасно; штатное решение — `scanner/.env` (compose подхватывает его из каталога файла: проверка `config -q` без переменной окружения → `rc=0`). Временный `.env` с dummy-значением удалён |
+| 8 | зафиксировать версии apt-пакетов | не сделано, `DL3008` подавлен комментарием | 60+ пакетов, пиннинг требует зеркального репозитория; зафиксированы pip, бинарники, testssl, шаблоны nuclei. Зафиксировано в §5 |
+| 9 | — | добавлен `cap_add: CHOWN` | без него `chown` в entrypoint даёт `Operation not permitted`, каталоги остаются root-owned и API/worker не могут писать |
+| 10 | — | `SHELL ["/bin/bash", "-o", "pipefail", "-c"]` только на слое проверки, затем `SHELL ["/bin/sh", "-c"]` | `pipefail` недоступен в POSIX `sh` (hadolint DL4006/SC3040); возврат к `/bin/sh` сохраняет поведение `HEALTHCHECK`/`CMD` |
+
+## 4. Проверки (все выполнены)
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Dockerfile | `hadolint scanner/Dockerfile` | `rc=0`, 0 замечаний |
+| YAML | `yamllint -c .yamllint scanner/docker-compose.yml scanner/configs/policy.yaml vpn-gateway/docker-compose.yml` | `rc=0` |
+| Shell | `shellcheck scanner/start-scanner.sh` | `rc=0` |
+| Compose | `VPN_API_TOKEN=dummy docker compose -p scanner -f scanner/docker-compose.yml config -q` | `rc=0` |
+| Fail-closed | `env -u VPN_API_TOKEN docker compose … config -q` | `rc=1`, `required variable VPN_API_TOKEN is missing a value: VPN_API_TOKEN is required (see scanner/.env.example)` |
+| Автозагрузка `.env` | `scanner/.env` c dummy + `env -u VPN_API_TOKEN … config -q` | `rc=0` |
+| PyPI-пины | `curl -4 …/pypi.org/pypi/<pkg>/<ver>/json` × 10 | все `HTTP 200` |
+| Сборка | `docker compose -p scanner -f scanner/docker-compose.yml build` | `Image scanner-scanner Built`, 22 шага, `3.05GB` |
+| Build-verify | слой `[18/22]` | `[OK] hexdump: hexdump from util-linux 2.39.3`, `[OK] testssl --help`, `[OK] nuclei-templates: 13510 yaml templates`, `[OK] python deps: bs4 lxml mcp mmh3 pytest yaml wafw00f`, 18× `[OK] Tool found` |
+| Рантайм: hexdump | `command -v hexdump` | `/usr/bin/hexdump` |
+| Рантайм: testssl | `testssl --help; echo rc` | `rc=0`; `git -C /opt/tools/testssl rev-parse HEAD` = `f14f6610b86fa76735ec935a9b9d165e1eec51ee` |
+| Рантайм: nuclei | `nuclei -templates /opt/tools/nuclei-templates -tl \| grep -c '^/opt'` | `13101` |
+| Рантайм: pip | `python3 -c importlib.metadata` | `mcp 1.30.0, PyYAML 6.0.3, mmh3 5.3.1, pytest 9.2.0, wafw00f 2.4.2, beautifulsoup4 4.14.3, lxml 6.1.1` |
+| Тесты | `docker run --rm --entrypoint /opt/venv/bin/python3 scanner-scanner:latest -m pytest /opt/scanner/tests/test_security_gates.py -q` | **51 passed in 1.35s** |
+| Entrypoint: каталоги | `stat -c '%n %a %u:%g' /opt/data/scanner/{jobs,locks,logs,emails,repos,home}` | все `755 1001:1001` |
+| Entrypoint: uploads | `stat -c '%n %a %u:%g' /opt/data/uploads` | `1777 0:0` (sticky сохранён) |
+| Bind API | `ss -Htlnp` в контейнере | `127.0.0.1:8080`, `0.0.0.0:8081` |
+| SC-12 извне | `docker run --network vpn-gate_vpn-internal … curl http://172.30.0.3:8080/health` | `rc=7` — `Couldn't connect to server` |
+| MCP доступен | `curl http://172.30.0.3:8081/health` из соседнего контейнера | `mcp_http=404` (соединение установлено, пути нет) |
+| REST loopback | `POST 127.0.0.1:8080/execute {"tool":"api_limits","args":[]}` | `{"status":"success", … budgets: censys/virustotal/abuseipdb …}` |
+| Healthcheck | `docker ps` | `Up … (healthy)` |
+| Policy в контейнере | `python3 -c yaml.safe_load(/opt/scanner/configs/policy.yaml)` | `curl True, subfinder True, exiftool False, vpn_ctl False`; `true: 49, false: 15` |
+| Контракты MCP | `ast`-подсчёт `@mcp.tool()` (команда из `AGENTS.md`) | `70` |
+| vpn-gateway caps | `docker exec vpn-gateway grep CapEff /proc/1/status` | `0x34c0` = `setgid,setuid,net_bind_service,net_admin,net_raw` (без `module`); лог: `dnsmasq started … as dnsmasq:nogroup` |
+
+## 5. Что осталось нерабочим после Batch 2 (осознанно)
+
+1. **Дефолт `SCANNER_API_HOST=0.0.0.0` в `api/server.py`** — compose задаёт `127.0.0.1`, но прямой
+   запуск (`docker run` без env) снова откроет `:8080` на весь контур. Смена дефолта в коде — Batch 3.
+2. **`nmap` raw-профили недоступны под uid 1001**: `os` (`-O`) и `ids-audit` (`syn/fin/null/xmas`).
+   `NET_RAW` не помогает — нужен `euid=0`, а `no-new-privileges:true` запрещает `setcap`/`setuid`.
+   Решение (отдельный привилегированный worker либо вывод профилей из каталога) — Batch 3.
+3. **Профиль `vulscan` нерабочий**: `vulscan/vulscan.nse` в образе отсутствует. `vulners` — рабочий
+   (см. §3.5). Удаление `vulscan` из `tools/nmap.py` + синхронизация каталога — Batch 3.
+4. **Хардкод URL searxng/browser в `tools/*.py`** — env из compose их переопределяет, но дефолты в коде остаются.
+5. **Версии apt-пакетов не зафиксированы** (`DL3008`), `theHarvester`/`SecLists` запинены,
+   но `pip install /opt/tools/theHarvester` тянет транзитивные зависимости без lock-файла.
+6. **Байпасы `SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK`** не удалены (SC-16) — только
+   задокументированы в `.env.example`. Удаление — Batch 3/4 (правка Python).
+7. **Egress-зависимые проверки не выполнялись**: туннель лежит (плейсхолдер профиля из Batch 1),
+   поэтому `curl`/`subfinder`/`virustotal` не прогонялись сквозь `vpn_required`. Косвенно закрытость
+   подтверждена отказом DNS: `POST /execute {"tool":"curl","args":["http://example.com"]}` →
+   `Unable to resolve host: example.com` (dnsmasq шлюза остановлен). Декларативно `vpn_required: true`
+   проверен загрузкой policy в контейнере (§4).
+8. `hermes/data/config.yaml` и `readme_vpn_gateway.md` — предсуществующие замечания линтеров,
+   вне диапазона Batch 2.
+
+## 6. Состояние хоста после Batch 2
+
+Пересобран образ `scanner-scanner:latest` (3.05 ГБ). Сети и volume не менялись
+(`bootstrap-networks.sh --check` из Batch 1 остаётся валидным). Пробные контейнеры (`scanner`,
+`vpn-gateway`) остановлены, временный `scanner/.env` с dummy-токеном удалён —
+запущенных контейнеров нет (`docker ps` пуст), как и до работ.
+На хосте появился каталог `scanner/data/` (рантайм-состояние, добавлен в `.gitignore`).
+
+Запуск после возврата реального профиля AmneziaWG:
+
+```bash
+cd ~/scanner/work
+cp scanner/.env.example scanner/.env && chmod 600 scanner/.env   # VPN_API_TOKEN = тот же, что в vpn-gateway/.env
+./bootstrap-networks.sh --check
+docker compose -p vpn-gateway -f vpn-gateway/docker-compose.yml up -d
+docker compose -p scanner   -f scanner/docker-compose.yml up -d
+```
+
+## 7. Следующий батч
+
+Batch 3 — `scanner/` Python-слой и хост: дефолт `SCANNER_API_HOST`, привилегированный worker для
+`nmap`-профилей, удаление `vulscan`, вынос URL searxng/browser из кода, удаление `SKIP_*`-байпасов,
+`nf_conntrack_max` на хосте (X-07).

@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 *.pyc
 **/data/profiles/*.conf
+
+# рантайм-состояние контейнера scanner (jobs/locks/logs/quotas) — не коммитится
+scanner/data/
