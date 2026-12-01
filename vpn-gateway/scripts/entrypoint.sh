@@ -37,11 +37,12 @@ for key in net.ipv4.ip_forward net.ipv4.conf.all.src_valid_mark; do
     val="$(sysctl -n "$key" 2>/dev/null || echo 0)"
     [ "$val" = "1" ] || die "$key=$val, ожидалось 1; задайте в docker-compose.yml (sysctls:)"
 done
+# VG-01b: disable_ipv6 должен быть 0 — awg-quick добавляет маршрут ::/0 через wg0
+# (в профилях AllowedIPs содержит ::/0); при disable_ipv6=1 `ip -6 route add` падает
+# и awg-quick откатывает wg0 целиком. Fail-fast: без этого туннель не поднимется.
 for key in net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.default.disable_ipv6; do
     val="$(sysctl -n "$key" 2>/dev/null || echo unknown)"
-    if [ "$val" != "1" ]; then
-        echo "[vpn-gateway] WARN: $key=$val, ожидалось 1 (docker-compose.yml sysctls:)" >&2
-    fi
+    [ "$val" = "0" ] || die "$key=$val, ожидалось 0 (IPv6 нужен awg-quick для ::/0); задайте в docker-compose.yml (sysctls:)"
 done
 
 # 2. VG-05: явное определение ролей интерфейсов по подсетям

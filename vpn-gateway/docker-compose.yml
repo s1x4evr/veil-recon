@@ -12,8 +12,13 @@ services:
     sysctls:
       net.ipv4.ip_forward: "1"
       net.ipv4.conf.all.src_valid_mark: "1"
-      net.ipv6.conf.all.disable_ipv6: "1"
-      net.ipv6.conf.default.disable_ipv6: "1"
+      # VG-01b: IPv6 ВНУТРИ контейнера должен быть включён (0): профили AmneziaWG содержат
+      # AllowedIPs ::/0, а awg-quick (форк без have_ipv6-гарда upstream wg-quick) при
+      # disable_ipv6=1 падает на `ip -6 route add ::/0 dev wg0` («IPv6 is disabled on
+      # nexthop device») и сносит wg0. Наружу IPv6 не течёт: docker-сети только IPv4,
+      # у контейнера нет IPv6-адресов и маршрутов, kill-switch — IPv4 iptables.
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
 
     cap_drop:
       - ALL
