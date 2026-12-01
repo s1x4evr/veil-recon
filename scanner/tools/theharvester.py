@@ -46,8 +46,8 @@ def validate(args: list) -> list:
             limit = int(args[2])
             if not (50 <= limit <= 1000):
                 raise ValidationError("Limit must be between 50 and 1000")
-        except ValueError:
-            raise ValidationError("Limit must be an integer")
+        except ValueError as exc:
+            raise ValidationError("Limit must be an integer") from exc
 
     if "--takeover" in args or "-t" in args:
         takeover = True

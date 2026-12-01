@@ -25,19 +25,19 @@ MAX_URL_LENGTH = 2048
 HOSTNAME_MAX_LENGTH = 253
 HOSTNAME_LABEL_MAX_LENGTH = 63
 
-_IANA_SPECIAL_IPV4_DENY = (
-    ipaddress.ip_network("192.0.0.0/24"),
-    ipaddress.ip_network("192.0.1.0/24"),
-    ipaddress.ip_network("192.12.109.0/24"),
-    ipaddress.ip_network("192.31.196.0/24"),
-    ipaddress.ip_network("192.52.193.0/24"),
-    ipaddress.ip_network("192.88.99.0/24"),
+_IANA_SPECIAL_IPV4_DENY: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("192.0.1.0/24"),
+    ipaddress.IPv4Network("192.12.109.0/24"),
+    ipaddress.IPv4Network("192.31.196.0/24"),
+    ipaddress.IPv4Network("192.52.193.0/24"),
+    ipaddress.IPv4Network("192.88.99.0/24"),
 )
 
-_IANA_SPECIAL_IPV6_DENY = (
-    ipaddress.ip_network("2001::/32"),    # Teredo
-    ipaddress.ip_network("100::/64"),     # Discard-only
-    ipaddress.ip_network("2001:db8::/32"), # Documentation
+_IANA_SPECIAL_IPV6_DENY: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("2001::/32"),    # Teredo
+    ipaddress.IPv6Network("100::/64"),     # Discard-only
+    ipaddress.IPv6Network("2001:db8::/32"), # Documentation
 )
 
 _HOSTNAME_RE = re.compile(
@@ -58,7 +58,7 @@ class ValidationError(Exception):
 
 
 def is_public(
-    addr: ipaddress._BaseAddress,
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
     """Return True only for globally routable public unicast addresses."""
 
@@ -106,7 +106,7 @@ def is_public(
 
 def parse_literal(
     host: str,
-):
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Return normalized IP address for a literal host, otherwise None."""
 
     if not isinstance(host, str):
@@ -230,10 +230,10 @@ def validate_dns_name(
 
 def resolve_all(
     hostname: str,
-) -> list[ipaddress._BaseAddress]:
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     """Resolve hostname and return all unique A/AAAA addresses."""
 
-    addresses: list[ipaddress._BaseAddress] = []
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     seen: set[str] = set()
 
     try:
@@ -246,7 +246,7 @@ def resolve_all(
         return []
 
     for info in infos:
-        raw_ip = info[4][0]
+        raw_ip = str(info[4][0])
         normalized_ip = raw_ip.split("%", 1)[0]
 
         if normalized_ip in seen:

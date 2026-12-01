@@ -37,7 +37,6 @@ PROFILE_NAMES = {
     "aggressive",
     "vuln",
     "vulners",
-    "vulscan",
     "full-ports",
     "ids-audit",
     "ftp",
@@ -64,6 +63,11 @@ MAX_USER_PORTS_WITHOUT_CONFIRMATION = 100
 MAX_PORTS = 65535
 DEFAULT_TIMEOUT = 600
 MAX_OUTPUT_CHARS = 262144
+
+# NM-01: контейнер работает от непривилегированного uid с CAP_NET_RAW — без
+# --privileged raw-сканы (-sS/-O/-sF/-sN/-sX/-A) падают с "requires root privileges".
+# --noninteractive запрещает интерактивные команды во время скана.
+BASE_NMAP_FLAGS: tuple[str, ...] = ("--privileged", "--noninteractive")
 
 
 class ConfirmationRequired(ValidationError):
@@ -92,7 +96,6 @@ PROFILES = {
     "aggressive": Profile(name="aggressive", requires_ports=True, requires_confirmation=True),
     "vuln": Profile(name="vuln", requires_ports=True, requires_confirmation=True),
     "vulners": Profile(name="vulners", requires_ports=True, requires_confirmation=True),
-    "vulscan": Profile(name="vulscan", requires_ports=True, requires_confirmation=True),
     "full-ports": Profile(name="full-ports", requires_ports=False, requires_confirmation=True),
     "ids-audit": Profile(name="ids-audit", requires_ports=True, requires_confirmation=True),
     "ftp": Profile(name="ftp", requires_ports=True, requires_confirmation=False),
@@ -344,48 +347,43 @@ def validate(args: list) -> list:
 
 
 def _build_command(nmap_bin: str, profile: str, target: str, ports: str | None) -> list[str]:
+    base = [nmap_bin, *BASE_NMAP_FLAGS]
     if profile == "quick":
-        return [nmap_bin, "-sT", "-Pn", "--top-ports", "1000", target]
+        return [*base, "-sT", "-Pn", "--top-ports", "1000", target]
     if profile == "services":
-        return [nmap_bin, "-sT", "-sV", "--version-intensity", "5", "-Pn", "-p", str(ports), target]
+        return [*base, "-sT", "-sV", "--version-intensity", "5", "-Pn", "-p", str(ports), target]
     if profile == "default":
-        return [nmap_bin, "-sT", "-sV", "-sC", "-Pn", "--host-timeout", "180s", "-p", str(ports), target]
+        return [*base, "-sT", "-sV", "-sC", "-Pn", "--host-timeout", "180s", "-p", str(ports), target]
     if profile == "safe":
-        return [nmap_bin, "-sT", "-sV", "--script", "safe", "-Pn", "--host-timeout", "180s", "-p", str(ports), target]
+        return [*base, "-sT", "-sV", "--script", "safe", "-Pn", "--host-timeout", "180s", "-p", str(ports), target]
     if profile == "http":
         return [
-            nmap_bin, "-sT", "-sV",
+            *base, "-sT", "-sV",
             "--script", "http-title,http-headers,http-methods,ssl-cert",
             "-Pn", "--host-timeout", "180s", "-p", str(ports), target,
         ]
     if profile == "mail":
         return [
-            nmap_bin, "-sT", "-sV",
+            *base, "-sT", "-sV",
             "--script", "smtp-commands,smtp-ntlm-info,ssl-cert",
             "-Pn", "--host-timeout", "180s", "-p", str(ports), target,
         ]
     if profile == "os":
-        return [nmap_bin, "-O", "-Pn", target]
+        return [*base, "-O", "-Pn", target]
     if profile == "aggressive":
-        return [nmap_bin, "-A", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
+        return [*base, "-A", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
     if profile == "vuln":
-        return [nmap_bin, "-sT", "-sV", "--script", "vuln", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
+        return [*base, "-sT", "-sV", "--script", "vuln", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
     if profile == "vulners":
-        return [nmap_bin, "-sT", "-sV", "--script", "vulners", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
-    if profile == "vulscan":
-        return [
-            nmap_bin, "-sT", "-sV",
-            "--script", "vulscan/vulscan.nse",
-            "-Pn", "--host-timeout", "300s", "-p", str(ports), target,
-        ]
+        return [*base, "-sT", "-sV", "--script", "vulners", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
     if profile == "ftp":
         return [
-            nmap_bin, "-sT", "-sV",
+            *base, "-sT", "-sV",
             "--script", "ftp-anon,ftp-bounce,ftp-syst",
             "-Pn", "--host-timeout", "120s", "-p", str(ports), target,
         ]
     if profile == "full-ports":
-        return [nmap_bin, "-sT", "-p-", "-Pn", "--min-rate", "1000", "--max-retries", "2", target]
+        return [*base, "-sT", "-p-", "-Pn", "--min-rate", "1000", "--max-retries", "2", target]
 
     raise ValidationError(f"Unsupported nmap profile: {profile}")
 
@@ -401,7 +399,15 @@ def _build_ids_command(nmap_bin: str, mode: str, target: str, ports: str) -> lis
     if mode not in profiles:
         raise ValidationError(f"Unsupported IDS audit mode: {mode}")
 
-    return [nmap_bin, *profiles[mode], "-Pn", "-p", ports, target]
+    return [
+        nmap_bin,
+        *BASE_NMAP_FLAGS,
+        *profiles[mode],
+        "-Pn",
+        "-p",
+        ports,
+        target,
+    ]
 
 
 def pre_validated_execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
@@ -464,7 +470,16 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         })
 
     job_id = str(uuid.uuid4())
-    os.makedirs(JOBS_DIR, mode=0o775, exist_ok=True)
+    try:
+        os.makedirs(JOBS_DIR, mode=0o775, exist_ok=True)
+    except OSError as exc:
+        return {
+            "status": "error",
+            "job_id": job_id,
+            "profile": profile,
+            "target": target,
+            "error": f"cannot create jobs directory {JOBS_DIR}: {exc}",
+        }
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
     now_ts = time.time()
 

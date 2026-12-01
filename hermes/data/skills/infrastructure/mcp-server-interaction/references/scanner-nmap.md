@@ -31,9 +31,12 @@ Policy (`configs/policy.yaml`): default `timeout: 30`, `max_timeout: 1800` (30 m
 | `aggressive` | Yes | **Yes** | `-A -Pn --host-timeout 300s -p <ports>` |
 | `vuln` | Yes | **Yes** | `-sT -sV --script vuln -Pn --host-timeout 300s -p <ports>` |
 | `vulners` | Yes | **Yes** | `-sT -sV --script vulners -Pn --host-timeout 300s -p <ports>` |
-| `vulscan` | Yes | **Yes** | `-sT -sV --script vulscan/vulscan.nse -Pn --host-timeout 300s -p <ports>` |
 | `full-ports` | No | **Yes** | `-sT -p- -Pn --min-rate 1000 --max-retries 2` |
 | `ids-audit` | Yes + `mode` | **Yes** | `-sT/-sS/-sF/-sN/-sX -Pn -p <ports>` |
+
+Every command above is prefixed with the base flags `--privileged --noninteractive` (`tools/nmap.py: BASE_NMAP_FLAGS`). `--privileged` is what makes raw profiles (`-sS/-sN/-sF/-sX/-O/-A`) work for the unprivileged `scanner` user (uid 1001) that holds only **ambient** `CAP_NET_RAW` — without it nmap aborts with `You requested a scan type which requires root privileges`. `--noninteractive` prevents nmap from stopping on script/error prompts inside the headless worker.
+
+The former `vulscan` profile is **removed** (Batch 3A): the `vulscan` NSE script set is not installed in the image (`vulners.nse` is), so the profile always failed with `ERROR: The NSE library directory "scripts/vulscan" was not found`. Use `vulners` or `vuln` instead.
 
 ## 4. Confirmation Flow (`CNF-...`)
 1. Obtain explicit operator consent **before** calling a gated profile.

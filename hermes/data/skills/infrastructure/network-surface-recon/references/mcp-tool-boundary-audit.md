@@ -13,7 +13,7 @@ Produce an **invariant / regression baseline** (`PASS` / `PASS WITH FINDINGS` / 
 
 ## Job & Confirmation Token Isolation
 - **UUID validation:** `nmap_status(job_id=...)`, `job_status(job_id=...)`, and the 6 `*_status(args=["<uuid>"])` pollers validate strict 36-char UUIDs and verify `job["tool"]` ownership (`Job belongs to '...', not '...'`) before reading `/opt/data/scanner/jobs/<uuid>.json`.
-- **Confirmation tokens (`CNF-...`):** Gated `nmap` profiles (`os`, `aggressive`, `vuln`, `vulners`, `vulscan`, `full-ports`, `ids-audit`) and VPN mutations (`gateway_switch`, `gateway_rotate`) require SQLite-backed, single-use `CNF-...` tokens bound to `(tool, sha256(args))` (`Pass '--confirm-token CNF-XXXXXXXX' to execute.`). Client-supplied `--confirmed` flags are rejected.
+- **Confirmation tokens (`CNF-...`):** Gated `nmap` profiles (`os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`) and VPN mutations (`gateway_switch`, `gateway_rotate`) require SQLite-backed, single-use `CNF-...` tokens bound to `(tool, sha256(args))` (`Pass '--confirm-token CNF-XXXXXXXX' to execute.`). Client-supplied `--confirmed` flags are rejected.
 
 ## Audit Report Structure
 1. Executive summary + single top-level verdict (`PASS` / `PASS WITH FINDINGS` / `FAIL`).

@@ -354,3 +354,146 @@ docker compose -p scanner   -f scanner/docker-compose.yml up -d
 Batch 3 — `scanner/` Python-слой и хост: дефолт `SCANNER_API_HOST`, привилегированный worker для
 `nmap`-профилей, удаление `vulscan`, вынос URL searxng/browser из кода, удаление `SKIP_*`-байпасов,
 `nf_conntrack_max` на хосте (X-07).
+
+---
+
+# FIX_LOG — Batch 3A (scanner: API/jobs/storage + gitleaks, browser v2, nmap)
+
+Дата: 2026-12-01. Ветка: `main` (репозиторий `~/scanner/work`).
+Основание: `reports/CODE_REVIEW_SCANNER.md` (SC-03, SC-04, SC-08, SC-09, SC-12, SC-13, SC-17, SC-23, SC-24, SC-25, SC-28, SC-29, SC-31).
+
+## 1. Итог
+
+Закрыты пункты Batch 3A. Batch 3B (Dockerfile/apt lock, `SKIP_*`-байпасы, egress/policy-слой, хостовые
+sysctl) — не начинался.
+
+| Пункт | Файлы | Статус |
+|---|---|---|
+| SC-12, SC-25 | `scanner/api/server.py` | готово, проверено живым запуском API |
+| SC-23 | `scanner/api/jobs.py` | готово, проверено на файлах с mtime 2.5 ч |
+| SC-17 | `scanner/wrappers/storage.py` | готово (`pyright` 0 ошибок) |
+| SC-29 | `scanner/wrappers/validation.py` | готово (`parse_literal`/`is_public`/`resolve_all`) |
+| SC-03 | `scanner/tools/gitleaks.py` | готово, живые пробы `dir`/`git` |
+| SC-04, SC-13 | `scanner/tools/browser.py` | готово, живые пробы через Browserless v2 |
+| SC-08, SC-09 | `scanner/tools/nmap.py` | готово, живые raw-пробы под uid 1001 |
+| SC-28 | `scanner/scanner_mcp/server.py` | готово (`bulk_dns`), счётчик `@mcp.tool()` = 70 |
+| SC-24 | `tools/{curl,dns,dnsx,exiftool,httpx,usql,wafw00f,whois,jarm,katana,theharvester}.py` | готово (`ruff` чисто) |
+| SC-31 | 9 файлов `hermes/data/skills/infrastructure/**`, `docs_kb/hermes/config.md`, `readme_scanner.md` | готово (контракт синхронизирован) |
+| дополнительно | `tools/{html_artifacts,service_fingerprint,registry,favicon_hash,email_harvest,nuclei_status}.py` | готово (остаточные `pyright`-ошибки) |
+
+## 2. Что изменено по существу
+
+### 2.1 `api/server.py` (SC-12, SC-25)
+- `HOST = os.environ.get("SCANNER_API_HOST", "127.0.0.1")` — loopback-дефолт в коде; compose-переменная
+  больше не единственный барьер (раньше при прямом `docker run` без env `:8080` открывался всему контуру).
+- Новый `_log_internal_error(where, exc)`: трейсбек идёт в `stderr` сервера, в ответе —
+  `{"status": "error", "error": "Internal server error"}`. Раньше `str(exc)` уходил клиенту и мог
+  содержать пути, строки подключения и токены.
+- В `/execute` и `/jobs` разведены ветки: `OverflowError` → 413, `ValueError`/`ValidationError` → 400,
+  прочее → 500 без деталей.
+
+### 2.2 `api/jobs.py` (SC-23)
+- Константы `ACTIVE_JOB_STATUSES = ("queued", "starting", "running")` и
+  `TERMINAL_JOB_STATUSES = ("finished", "partial", "error")`.
+- `_sweep_finished_jobs()`: файловые джобы в активном статусе **не удаляются независимо от `mtime`**
+  (воркер `nmap`/`naabu` живёт дольше окна retention 3600 с — файл джобы перезаписывается воркером, и
+  досрочное удаление теряло результат). Для терминальных добавлена проверка `end_time < cutoff`;
+  `*.out` удаляется только как сирота без парного `*.json`.
+- `B904`: `raise RuntimeError(...) from exc`.
+
+### 2.3 `wrappers/storage.py`, `wrappers/validation.py` (SC-17, SC-29)
+- `normalize_payload`: `data`/`tls_info` явно типизируются `dict[str, Any]` с `isinstance`-проверками —
+  исчезли 6 `reportOptionalMemberAccess`. `norm_target` в `acknowledge_events` инициализируется до использования.
+- `validation.py`: `_IANA_SPECIAL_IPV4_DENY`/`_IANA_SPECIAL_IPV6_DENY` типизированы как
+  `tuple[IPv4Network, ...]`/`tuple[IPv6Network, ...]`; `is_public`, `parse_literal`, `resolve_all`
+  возвращают `IPv4Address | IPv6Address` вместо `_BaseAddress` (ветки `.packed`/`.compressed` теперь типобезопасны).
+  Логика SSRF-блока и IP-пиннинга не менялась.
+
+### 2.4 `tools/gitleaks.py` (SC-03)
+- Режим выбирается по цели: `_is_git_repo()` → `gitleaks git <path>`, иначе `gitleaks dir <path>`
+  (в 8.30.1 `detect --source` удалён, а `detect` на не-git цели падал с `not a git repository`).
+- `returncode == 1` («находки есть») — штатный успех; `not in (0, 1)` → `status: error` с текстом stderr.
+  Отдельная ошибка, если rc=1, но JSON-отчёт пуст.
+- `_load_findings()` вырезает поле `Secret` и принудительно ставит `Match = "REDACTED"`, если `--redact`
+  не сработал; сырые секреты в ответ не попадают.
+- Fallback: если git-режим молча провалился (`dubious ownership`, `not a git repository`) — пересчёт
+  рабочего дерева в `dir`-режиме с полем `fallback_reason` (иначе получался ложный «секретов нет»).
+
+### 2.5 `tools/browser.py` (SC-04, SC-13)
+- Удалены `setExtraHTTPHeaders` (Chromium → `net::ERR_INVALID_ARGUMENT` → Browserless 500) и
+  deprecated `?ignoreHTTPSErrors`.
+- Пиннинг через аргумент запуска: `--host-resolver-rules=MAP <host> <ip>` (несколько записей для всех
+  валидированных A/AAAA), URL в `payload.url` остаётся исходным → SNI и `Host` сохраняются.
+- Всё через поддерживаемый `?launch={...}`: `args` (`--no-sandbox`, `--disable-setuid-sandbox`,
+  `--disable-dev-shm-usage`, `--disable-gpu`, rules), `acceptInsecureCerts: true`, `protocolTimeout`;
+  `waitForSelector` — объект `{"selector": ..., "timeout": ...}` (схема v2, `additionalProperties: false`).
+- `BROWSER_API_URL` читается из окружения (дефолт `http://browser:3000`).
+- В ответ добавлены `pinning_applied`, `host_resolver_rules`, `tls_verification`.
+
+### 2.6 `tools/nmap.py`, `scanner_mcp/server.py` (SC-08, SC-09, SC-28)
+- `BASE_NMAP_FLAGS = ("--privileged", "--noninteractive")` подставлен во все билдеры
+  (`_build_command`, `_build_ids_command`), плюс в `tools/service_fingerprint.py`.
+  `--privileged` — ключевой: у процесса API uid 1001 только **ambient** `CAP_NET_RAW`, поэтому без флага
+  nmap обрывается на `You requested a scan type which requires root privileges`.
+- Профиль `vulscan` удалён из `PROFILE_NAMES`/`PROFILES` (NSE-набора `scripts/vulscan` в образе нет,
+  профиль всегда падал; `vulners`/`vuln` остаются).
+- `bulk_dns` в MCP: `domains` передаётся как `list(domains)`, а не `[domains]`
+  (иначе `bulk_dns` получал список-в-списке и валидация отклоняла вызов).
+- `os.makedirs(JOBS_DIR, ...)` обёрнут в `try/except OSError` → структурированная ошибка вместо трейсбека.
+
+### 2.7 Документация (SC-31, hard invariant №1)
+`vulscan` убран из списков гейтированных профилей в 9 файлах:
+`hermes/data/skills/infrastructure/{ORCHESTRATION-MAP.md, mcp-server-interaction/SKILL.md,
+mcp-server-interaction/references/scanner-nmap.md, network-surface-recon/references/{scanner-tool-catalog.md,
+argument-contracts-and-pitfalls.md, mcp-tool-boundary-audit.md}, recon-triage/references/scan-profile-selection.md}`,
+`docs_kb/hermes/config.md`, `readme_scanner.md`. В `scanner-nmap.md` добавлен абзац про
+`BASE_NMAP_FLAGS` и причину удаления `vulscan`.
+
+## 3. Проверки (Definition of Done)
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Линтер | `ruff check .` в `scanner/` | **All checks passed!** |
+| Типы | `pyright` в `scanner/` | **0 errors** (было 13) |
+| Тесты | `docker run -v $PWD/scanner:/opt/scanner … pytest tests/test_security_gates.py -q` | **51 passed in 1.22s** |
+| Контракт MCP | `ast`-подсчёт `@mcp.tool()` | **70** |
+| Синтаксис | `python3 -m py_compile` по всем изменённым `.py` | OK |
+| nmap: контроль без флага | `setpriv --reuid=1001 --ambient-caps=+net_raw nmap -sS -Pn -p 80 <scanme>` | `You requested a scan type which requires root privileges. QUITTING!` |
+| nmap: `-sS --privileged` | те же caps, `--privileged --noninteractive -sS -Pn -p 80,443` | `80/tcp open http`, `443/tcp filtered https` |
+| nmap: `-O --privileged` | `-O -Pn --host-timeout 25s` | `Aggressive OS guesses: … (94%)`, `OS detection performed` |
+| nmap: `-sF/-sN/-sX --privileged` | по одному порту | `80/tcp open\|filtered http` во всех трёх |
+| nmap: сквозной путь | `nmap ids-audit scanme.nmap.org 80,443 syn` + `CNF-…` токен, воркер под uid 1001 | `status: finished`, `rc=0`, команда = `nmap --privileged --noninteractive -sS -Pn -p 80,443 <ip>` |
+| gitleaks: не-git цель | `gitleaks.execute(["/opt/data/uploads/b3probe/plain"])` | `scan_mode: dir`, `returncode: 1` → `status: success`, `findings_count: 3` (`aws-access-token`, `github-pat`, `generic-api-key`) |
+| gitleaks: маскирование | поиск посадочных секретов в JSON ответа | `Match: "REDACTED"`, поля `Secret` нет, сырых значений в ответе нет |
+| gitleaks: git-режим | репозиторий от другого uid | `fallback_reason: git-mode scan failed … dir-mode`, `findings_count: 3` |
+| gitleaks: allowlist | `/tmp`, `/opt/data/uploads/…/../../../etc` | `Path escapes allowed directories` |
+| browser: пиннинг | `browser.execute(["http://example.com/"])` и `https://…` | `status: success`, `pinning_applied: true`, `host_resolver_rules: "MAP example.com 104.20.23.154 MAP …"`, `title: "Example Domain"` |
+| browser: контроль пиннинга | валидация подменена на чёрную дыру `192.0.2.1` | `status: error` (Chromium не резолвит name-подстановкой) → правило `--host-resolver-rules` действительно применяется, DNS-rebinding закрыт |
+| jobs: retention | файлы джоб со `mtime = now-9000`, статусы `queued/starting/running/finished/error/partial` | выжили `act-queued.json`, `act-starting.json`, `act-running.json` + парный `act-running.out`; `dropped: 4` (3 терминальных + сирота `orphan.out`) |
+| API: bind | `ss -ltn` в контейнере | `127.0.0.1:18080` (наружу — `code=000`, соединение не установлено) |
+| API: 500 без утечек | `POST /execute` с инструментом, бросающим `RuntimeError("… password=<dummy> …")` | тело `{"status":"error","error":"Internal server error"}`; трейсбек с секретом — только в stderr сервера |
+| API: 400 | `POST /jobs {"tool":"nope"}` | `400 {"status":"error","error":"Unknown tool: nope"}` |
+
+## 4. Что осталось на Batch 3B
+
+1. **SC-05/SC-06/SC-07** (CRITICAL): `katana`, `wafw00f`, `httpx` — в Batch 3A тронуты только
+   линтер-правки (`check=False`, `raise … from exc`); логика флагов/парсинга не менялась.
+2. **SC-16**: байпасы `SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK` сохранены — на них держатся
+   `tests/test_security_gates.py`; удаление требует тестового стенда со стоящим `vpn-gateway`.
+3. **SC-10, SC-11, SC-14…SC-15, SC-18…SC-22, SC-26, SC-27, SC-30, SC-32** — вне Batch 3A.
+4. **`browser_fetch` не отдаёт HTTP-статус цели**: Browserless `/content` возвращает только тело,
+   поэтому `404`/`500` на цели выглядят как `status: success` (в ответе есть `html_length`, но нет кода).
+   Отдельный пункт для Batch 3B.
+5. **`nmap` raw-профили теперь рабочие, но требуют `CAP_NET_RAW` в ambient-массиве**
+   (`start-scanner.sh: --inh-caps=+net_raw --ambient-caps=+net_raw`). Контейнер, запущенный через
+   `docker run --user 1001 --cap-add NET_RAW`, их **не** получает (`CapEff=0`) — проверено;
+   production-путь через `setpriv` работает.
+
+## 5. Состояние хоста после Batch 3A
+
+Образы не пересобирались (изменения в `scanner/` монтируются как `./data`/`/opt/scanner` только в
+пробных контейнерах). Сети и `osint-uploads` не менялись. Все пробные контейнеры
+(`b3probe-scan`, `b3probe-nmap*`, `b3probe-e2e`, `b3probe-browser`, `b3probe-web`) удалены,
+`docker ps` пуст — как и до работ. Посадочные секреты и тестовые репозитории существовали только
+внутри пробных контейнеров (`/opt/data/uploads/b3probe` на ephemeral-слое) и в `reports/` не попали.
+

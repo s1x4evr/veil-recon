@@ -31,7 +31,7 @@ Load before calling unfamiliar wrappers or diagnosing non-target errors.
 
 ### `nmap` Profiles (`nmap(profile=..., target=..., ports=..., mode=..., confirm_token=...)`)
 - **Non-gated:** `quick` (no ports), `services`, `default`, `safe`, `http`, `mail`, `ftp` (require comma-separated `ports`, max 100 ports without gate).
-- **Gated (`CNF-...` token required):** `os` (no ports), `full-ports` (no ports), `aggressive`, `vuln`, `vulners`, `vulscan`, `ids-audit` (requires `ports` + `mode` in `connect|syn|fin|null|xmas|all`).
+- **Gated (`CNF-...` token required):** `os` (no ports), `full-ports` (no ports), `aggressive`, `vuln`, `vulners`, `ids-audit` (requires `ports` + `mode` in `connect|syn|fin|null|xmas|all`).
 - **Constraints:** All profiles include `-Pn`. Port ranges (`80-90`) are rejected by `nmap` — use comma-separated lists or discover ranges with `naabu` first.
 - **Confirmation Flow:** Ask operator consent **before** calling a gated profile → first call returns `confirmation_required` with `CNF-XXXXXXXX` → immediately re-call with `confirm_token="CNF-XXXXXXXX"` (tokens are single-use and short-lived).
 

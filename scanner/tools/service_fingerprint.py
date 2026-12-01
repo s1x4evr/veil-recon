@@ -43,6 +43,10 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
     cmd = [
         "nmap",
+        # NM: явные флаги режима — nmap не должен попадать в интерактивный стоп
+        # и обязан пробовать raw-сокет под ambient CAP_NET_RAW (uid 1001).
+        "--privileged",
+        "--noninteractive",
         "-sT",
         "-sV",
         "-Pn",
@@ -70,6 +74,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             root = ET.fromstring(proc.stdout)
             for port_elem in root.findall(".//port"):
                 port_id = port_elem.get("portid")
+                if port_id is None or not port_id.isdigit():
+                    continue
                 state = port_elem.find("state")
                 state_val = state.get("state") if state is not None else "unknown"
 

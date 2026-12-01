@@ -25,6 +25,13 @@ JOB_RETENTION_SECONDS = 3600
 
 RETENTION_SWEEP_INTERVAL_SECONDS = 300
 
+# Статусы фоновых job-файлов (пишут tools/*_worker, читают tools/*_status.py).
+# Живые job-файлы retention не трогает никогда — иначе sweep убивает ещё не
+# завершившийся скан (nmap/naabu/subfinder) просто по старому mtime.
+ACTIVE_JOB_STATUSES = ("queued", "starting", "running")
+
+TERMINAL_JOB_STATUSES = ("finished", "partial", "error")
+
 
 @dataclass
 class Job:
@@ -113,7 +120,7 @@ class JobManager:
             for job_id in list(self.jobs.keys()):
                 job = self.jobs[job_id]
 
-                if job.status in ("queued", "running"):
+                if job.status in ACTIVE_JOB_STATUSES:
                     continue
 
                 if job.finished_at is None:
@@ -140,10 +147,18 @@ class JobManager:
                         continue
                     with job_file.open("r", encoding="utf-8") as f:
                         meta = json.load(f)
-                    status = meta.get("status", "")
+                    if not isinstance(meta, dict):
+                        continue
+                    status = str(meta.get("status", ""))
+
+                    # queued/starting/running — не удаляем независимо от mtime:
+                    # воркер может жить дольше окна retention.
+                    if status in ACTIVE_JOB_STATUSES:
+                        continue
+
                     end_time = meta.get("end_time")
                     should_remove = (
-                        status in ("finished", "partial", "error")
+                        status in TERMINAL_JOB_STATUSES
                         and (end_time is None or float(end_time) < cutoff)
                     ) or mtime < (now - max(self.retention_seconds * 2, 7200))
 
@@ -208,7 +223,7 @@ class JobManager:
                 job.job_id
             )
 
-        except Full:
+        except Full as exc:
             with self.lock:
                 self.jobs.pop(
                     job.job_id,
@@ -217,7 +232,7 @@ class JobManager:
 
             raise RuntimeError(
                 "Scanner job queue is full"
-            )
+            ) from exc
 
         return job
 

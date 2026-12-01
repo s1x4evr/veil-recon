@@ -3,18 +3,24 @@
 import json
 import os
 import re
+import sys
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from wrappers.common import BASE_DIR
 from wrappers.executor import execute, sanitize_args
+from wrappers.validation import ValidationError
 
 from api.jobs import JobManager
 
 
+# SC-12: REST API нужен ТОЛЬКО внутри контейнера (FastMCP ходит в него по
+# http://127.0.0.1:8080). Значение по умолчанию — loopback: разрыв наружной
+# поверхности не должен зависеть от наличия переменной окружения.
 HOST = os.environ.get(
     "SCANNER_API_HOST",
-    "0.0.0.0",
+    "127.0.0.1",
 )
 
 PORT = int(
@@ -42,6 +48,23 @@ class ScannerAPIHandler(
 ):
 
     server_version = "ScannerAPI/2.0"
+
+    # --------------------------------------------------
+    # Server-side error logging (трейсбек — только в stderr, не в ответ)
+    # --------------------------------------------------
+
+    @staticmethod
+    def _log_internal_error(
+        where: str,
+        exc: BaseException,
+    ) -> None:
+        print(
+            f"[scanner-api] internal error in {where}: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        traceback.print_exc()
 
     # --------------------------------------------------
     # Response
@@ -305,11 +328,12 @@ class ScannerAPIHandler(
                         )
                         return
                     except Exception as exc:
+                        self._log_internal_error("/jobs/<id> read", exc)
                         self._send_json(
                             500,
                             {
                                 "status": "error",
-                                "error": f"Failed to read job file: {exc}",
+                                "error": "Failed to read job file",
                             },
                         )
                         return
@@ -379,13 +403,27 @@ class ScannerAPIHandler(
                     },
                 )
 
-            except Exception as exc:
+            except (ValueError, ValidationError) as exc:
 
+                # Клиентские ошибки валидации: текст безопасен и полезен MCP.
                 self._send_json(
                     400,
                     {
                         "status": "error",
                         "error": str(exc),
+                    },
+                )
+
+            except Exception as exc:
+
+                # Неожиданная внутренняя ошибка: подробности — только в stderr
+                # (в них могут быть пути, токены, строки подключения).
+                self._log_internal_error("/execute", exc)
+                self._send_json(
+                    500,
+                    {
+                        "status": "error",
+                        "error": "Internal server error",
                     },
                 )
 
@@ -431,8 +469,16 @@ class ScannerAPIHandler(
                         "job": job_manager.serialize(job),
                     },
                 )
-            except Exception as exc:
+            except OverflowError as exc:
+                self._send_json(413, {"status": "error", "error": str(exc)})
+            except (ValueError, ValidationError) as exc:
                 self._send_json(400, {"status": "error", "error": str(exc)})
+            except Exception as exc:
+                self._log_internal_error("/jobs", exc)
+                self._send_json(
+                    500,
+                    {"status": "error", "error": "Internal server error"},
+                )
             return
 
     # --------------------------------------------------

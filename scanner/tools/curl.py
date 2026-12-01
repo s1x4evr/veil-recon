@@ -151,6 +151,7 @@ def execute(
         capture_output=True,
         text=True,
         timeout=timeout + 2,
+        check=False,
     )
 
     return {

@@ -173,6 +173,7 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
 
     probes = []

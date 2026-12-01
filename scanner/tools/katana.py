@@ -52,8 +52,8 @@ def validate(args: list) -> list:
             depth = int(args[1])
             if not (1 <= depth <= 3):
                 raise ValidationError("Crawl depth must be between 1 and 3")
-        except ValueError:
-            raise ValidationError("Depth parameter must be an integer")
+        except ValueError as exc:
+            raise ValidationError("Depth parameter must be an integer") from exc
 
     return [norm_url, pinned_url, host_header or "", str(depth)]
 

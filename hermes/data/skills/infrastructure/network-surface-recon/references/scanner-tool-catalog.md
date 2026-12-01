@@ -107,7 +107,7 @@
 | Инструмент | Сигнатура запуска | Сигнатура опроса | Особенности и ограничения |
 | :--- | :--- | :--- | :--- |
 | `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. **Требует `06_awg_swe_no_WARP`.** |
-| `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `vulscan`, `full-ports`, `ids-audit`. **Требует `06_awg_swe_no_WARP`.** |
+| `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`. **Требует `06_awg_swe_no_WARP`.** |
 | `subfinder` | `subfinder(args=["domain.com"])` | `subfinder_status(args=["<uuid>"])` | Пассивное перечисление поддоменов (`subfinder` + `findomain`). |
 | `nuclei_audit` | `nuclei_audit(args=["url", "tech,ssl,headers"])` | `nuclei_status(args=["<uuid>"])` | Безопасный аудит конфигураций (`tech`, `ssl`, `dns`, `headers`, `misconfig`) с IP-пиннингом и SNI. |
 | `testssl` | `testssl(target="host", port=443)` | `testssl_status(args=["<uuid>"])` | Глубокий аудит TLS/SSL (протоколы, шифры, уязвимости). |

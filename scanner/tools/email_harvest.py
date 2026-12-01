@@ -36,7 +36,7 @@ class _IPv4OnlyHTTPConnection(http.client.HTTPConnection):
         self.sock = self._create_connection(
             (self.host, self.port),
             self.timeout,
-            self.source_address,
+            getattr(self, "source_address", None),
         )
 
     def _create_connection(self, address, timeout, source_address):
@@ -51,9 +51,10 @@ class _IPv4OnlyHTTPConnection(http.client.HTTPConnection):
             raise OSError(f"No IPv4 addresses for {host}")
         last_error = None
         for info in infos:
+            sockaddr = info[4]
             try:
                 return socket.create_connection(
-                    info[4],
+                    (str(sockaddr[0]), int(sockaddr[1])),
                     timeout,
                     source_address,
                 )

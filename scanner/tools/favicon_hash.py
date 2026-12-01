@@ -10,7 +10,8 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-import mmh3
+# mmh3 ставится только в контейнерный venv (requirements.txt) — на хосте его нет.
+import mmh3  # type: ignore[import-not-found]
 
 from wrappers.validation import (
     ValidationError,

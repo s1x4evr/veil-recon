@@ -80,6 +80,7 @@ def execute(
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
 
     raw_records = [line.strip() for line in result.stdout.splitlines() if line.strip()]

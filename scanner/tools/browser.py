@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
@@ -22,6 +21,17 @@ DEFAULT_TIMEOUT = 15
 MAX_BROWSER_HTML_BYTES = 2 * 1024 * 1024  # 2 MB
 BROWSER_API_URL = os.environ.get("BROWSER_API_URL", "http://browser:3000")
 
+# Сколько адресов отдаём Chromium в host-resolver-rules (ограничение длины query).
+MAX_PINNED_IPS = 8
+
+# BR-01/BR-02: аргументы Chromium передаёт scanner — browserless сам их не подставляет.
+CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+)
+
 CHALLENGE_PATTERNS = [
     r"just a moment\.\.\.",
     r"attention required!\s*\|\s*cloudflare",
@@ -36,19 +46,22 @@ CHALLENGE_PATTERNS = [
 ]
 
 
-def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
-    parsed = urllib.parse.urlsplit(raw_url)
-    hostname = parsed.hostname or ""
-    if parse_literal(hostname) is not None:
-        return raw_url, None
+def _host_resolver_rules(
+    hostname: str,
+    public_ips: list[str],
+) -> str:
+    """BR-03: IP pinning через Chromium `--host-resolver-rules`.
 
-    ip_obj = ipaddress.ip_address(pinned_ip)
-    ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
-    new_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
-    pinned_url = urllib.parse.urlunsplit(
-        (parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment)
+    Домен остаётся в URL (SNI/Host/сертификат не ломаются, `setExtraHTTPHeaders`
+    не нужен), но резолвится только валидированный публичный IP — DNS rebinding и
+    приватные цели из браузера невозможны.
+    """
+    if not hostname or not public_ips:
+        return ""
+
+    return " ".join(
+        f"MAP {hostname} {ip}" for ip in public_ips[:MAX_PINNED_IPS]
     )
-    return pinned_url, parsed.netloc
 
 
 def validate(args: list) -> list:
@@ -130,24 +143,47 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "error": str(exc),
         }
 
-    pinned_url, host_header = _pin_url(norm_url, public_ips[0])
+    parsed = urllib.parse.urlsplit(norm_url)
+    target_host = parsed.hostname or ""
+    literal_ip = parse_literal(target_host) is not None
+
+    launch_args = list(CHROMIUM_LAUNCH_ARGS)
+    resolver_rules = ""
+    pinning_applied = False
+
+    if not literal_ip:
+        resolver_rules = _host_resolver_rules(target_host, public_ips)
+        if resolver_rules:
+            launch_args.append(f"--host-resolver-rules={resolver_rules}")
+            pinning_applied = True
+
+    launch: dict = {
+        "args": launch_args,
+        # BR-04: TLS цели не верифицируется (у sidecar self-signed сертификаты).
+        # В v2 это launch-опция, а не deprecated ?ignoreHTTPSErrors.
+        "acceptInsecureCerts": True,
+        "protocolTimeout": int((timeout + 5) * 1000),
+    }
 
     payload: dict = {
-        "url": pinned_url,
+        "url": norm_url,
         "gotoOptions": {
             "waitUntil": "domcontentloaded",
             "timeout": int(timeout * 1000),
         },
     }
-    if host_header:
-        payload["setExtraHTTPHeaders"] = {"Host": host_header}
 
     if wait_selector:
-        payload["waitForSelector"] = {"selector": wait_selector, "timeout": 5000}
+        # Browserless v2: waitForSelector — объект {selector, timeout}.
+        payload["waitForSelector"] = {
+            "selector": wait_selector,
+            "timeout": 5000,
+        }
 
-    endpoint = f"{BROWSER_API_URL.rstrip('/')}/content"
-    if host_header and pinned_url.startswith("https://"):
-        endpoint = f"{endpoint}?ignoreHTTPSErrors=true"
+    query = urllib.parse.urlencode(
+        {"launch": json.dumps(launch, separators=(",", ":"))}
+    )
+    endpoint = f"{BROWSER_API_URL.rstrip('/')}/content?{query}"
 
     req = urllib.request.Request(
         endpoint,
@@ -172,6 +208,10 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "challenge_detected": is_challenge,
                 "url": url,
                 "pinned_ip": public_ips[0],
+                "pinned_ips": public_ips,
+                "pinning_applied": pinning_applied,
+                "host_resolver_rules": resolver_rules or None,
+                "tls_verification": "disabled",
                 "title": title,
                 "trackers": trackers,
                 "text_content": text_preview,

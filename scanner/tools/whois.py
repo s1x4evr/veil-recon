@@ -195,6 +195,7 @@ def _fallback_system_whois(target_type: str, target: str, deadline: float) -> di
                 capture_output=True,
                 text=True,
                 timeout=per_attempt,
+                check=False,
             )
             raw = result.stdout.strip()
             if result.returncode == 0 and raw:

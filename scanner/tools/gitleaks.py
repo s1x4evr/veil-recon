@@ -27,6 +27,92 @@ def validate(args: list) -> list:
     return [target_path]
 
 
+def _is_git_repo(path: str) -> bool:
+    """Best-effort detection of a git work tree at the scan root."""
+    marker = os.path.join(path, ".git")
+    return os.path.isdir(marker) or os.path.isfile(marker)
+
+
+def _build_command(
+    binary: str,
+    scan_mode: str,
+    target_path: str,
+    report_path: str,
+) -> list[str]:
+    """gitleaks >= 8.23: цель — позиционный аргумент (`git`/`dir`), `detect --source` удалён."""
+    return [
+        binary,
+        "git" if scan_mode == "git" else "dir",
+        target_path,
+        "--report-format", "json",
+        "--report-path", report_path,
+        "--redact",
+        "--no-banner",
+        "--log-level", "error",
+    ]
+
+
+def _run_scan(
+    binary: str,
+    scan_mode: str,
+    target_path: str,
+    report_path: str,
+    timeout: int,
+) -> tuple[int, str]:
+    result = run(
+        _build_command(binary, scan_mode, target_path, report_path),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return result.returncode, (result.stderr or "")
+
+
+# Git-режим молча даёт пустой отчёт, если репозиторий принадлежит другому uid
+# ("dubious ownership") или это не git вообще: gitleaks при этом выходит с кодом 0.
+# Такой скан нельзя выдавать за «секретов нет» — нужен пересчёт рабочего дерева.
+_GIT_FAILURE_MARKERS = (
+    "dubious ownership",
+    "not a git repository",
+    "fatal: detected",
+    "err [git]",
+)
+
+
+def _git_scan_failed(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _GIT_FAILURE_MARKERS)
+
+
+def _load_findings(report_path: str) -> list[dict]:
+    """Parse the JSON report and strip every raw secret material."""
+    findings: list[dict] = []
+
+    if not os.path.isfile(report_path) or os.path.getsize(report_path) == 0:
+        return findings
+
+    try:
+        with open(report_path, "r", encoding="utf-8") as f:
+            raw_findings = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return findings
+
+    if not isinstance(raw_findings, list):
+        return findings
+
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        item.pop("Secret", None)
+        # Defensive: если --redact не применился — сырое совпадение наружу не уходит.
+        if item.get("Match") not in (None, "", "REDACTED"):
+            item["Match"] = "REDACTED"
+        findings.append(item)
+
+    return findings
+
+
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     target_path = args[0]
     binary = shutil.which("gitleaks") or "/opt/tools/bin/gitleaks"
@@ -34,44 +120,60 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as report_file:
         report_path = report_file.name
 
-    command = [
-        binary,
-        "detect",
-        "--source", target_path,
-        "--report-format", "json",
-        "--report-path", report_path,
-        "--redact",
-        "--no-banner",
-    ]
+    scan_mode = "git" if _is_git_repo(target_path) else "dir"
+    fallback_reason: str | None = None
 
     try:
-        result = run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        returncode, stderr = _run_scan(binary, scan_mode, target_path, report_path, timeout)
 
-        findings = []
-        if os.path.isfile(report_path) and os.path.getsize(report_path) > 0:
-            try:
-                with open(report_path, "r", encoding="utf-8") as f:
-                    raw_findings = json.load(f)
-                if isinstance(raw_findings, list):
-                    for item in raw_findings:
-                        if isinstance(item, dict):
-                            item.pop("Secret", None)
-                            findings.append(item)
-            except json.JSONDecodeError:
-                pass
+        if scan_mode == "git" and (returncode not in (0, 1) or _git_scan_failed(stderr)):
+            fallback_reason = (
+                "git-mode scan failed (repository ownership or not a git work tree); "
+                "rescanned the working tree with dir-mode"
+            )
+            scan_mode = "dir"
+            returncode, stderr = _run_scan(binary, scan_mode, target_path, report_path, timeout)
 
-        return {
+        # Код 1 у gitleaks означает «находки есть» — это штатный результат, не ошибка.
+        if returncode not in (0, 1):
+            return {
+                "status": "error",
+                "source": target_path,
+                "scan_mode": scan_mode,
+                "returncode": returncode,
+                "error": (
+                    "gitleaks failed: "
+                    f"{stderr.strip()[:300]}"
+                ),
+            }
+
+        findings = _load_findings(report_path)
+
+        if returncode == 1 and not findings:
+            return {
+                "status": "error",
+                "source": target_path,
+                "scan_mode": scan_mode,
+                "returncode": returncode,
+                "error": (
+                    "gitleaks exited with leaks but the JSON report is empty "
+                    "or unreadable"
+                ),
+            }
+
+        payload = {
+            "status": "success",
             "source": target_path,
+            "scan_mode": scan_mode,
+            "leaks_found": bool(findings),
             "findings_count": len(findings),
             "findings": findings,
-            "returncode": result.returncode,
-            "stderr": result.stderr,
+            "returncode": returncode,
+            "stderr": stderr.strip()[:500],
         }
+        if fallback_reason:
+            payload["fallback_reason"] = fallback_reason
+        return payload
     finally:
         if os.path.isfile(report_path):
             os.remove(report_path)

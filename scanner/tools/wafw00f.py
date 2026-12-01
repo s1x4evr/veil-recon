@@ -76,6 +76,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except TimeoutExpired:
         return {

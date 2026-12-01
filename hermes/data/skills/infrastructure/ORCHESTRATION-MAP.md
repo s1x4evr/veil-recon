@@ -107,7 +107,7 @@
    - Штатный профиль `01_awg_fr.conf` (Cloudflare WARP) проксирует L4 TCP и порождает ложнооткрытые порты в `naabu`/`nmap`, а также блокирует не-HTTP протоколы (`25`, `445`, прямые порты СУБД).
    - Любое активное сканирование портов (`naabu`, `nmap`), `usql` и не-HTTP проверки (`service_fingerprint`, `network check`) выполняются строго в окне `06_awg_swe_no_WARP.conf` (`warp=off`, с контролем `gateway_profiles()` → `gateway_check()` + `speedtest()`) с обязательным возвратом на `01_awg_fr.conf` (`warp=on`) и фиксацией цепочки профилей в отчёте.
 4. **Авторизационные барьеры (`CNF-...`):**
-   - Гейтированные профили `nmap` (`os`, `aggressive`, `vuln`, `vulners`, `vulscan`, `full-ports`, `ids-audit`) и смена VPN-профиля (`gateway_switch`, `gateway_rotate`) требуют предварительного согласия оператора и одноразового токена `CNF-...`.
+   - Гейтированные профили `nmap` (`os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`) и смена VPN-профиля (`gateway_switch`, `gateway_rotate`) требуют предварительного согласия оператора и одноразового токена `CNF-...`.
 5. **Квоты и серверный TTL-кэш OSINT:**
    - Перед сериями лимитированных запросов проверять остаток через `api_limits(args=[])`. Повторный вызов `shodan_ip`, `virustotal`, `abuseipdb_check`, `otx`, `censys_view`, `censys_search` в пределах TTL возвращает ответ из SQLite-кэша (`"cached": true`, без списания квоты) и при публикации маркируется как **`HISTORICAL`**.
 6. **Защита от недоверенных данных:**

@@ -54,7 +54,8 @@ def _worker_alive(pid) -> bool:
 def _extract_finding(item: dict) -> dict | None:
     if not isinstance(item, dict):
         return None
-    info = item.get("info") if isinstance(item.get("info"), dict) else {}
+    raw_info = item.get("info")
+    info: dict = raw_info if isinstance(raw_info, dict) else {}
     return {
         "template_id": item.get("template-id") or item.get("template_id"),
         "name": info.get("name"),

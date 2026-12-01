@@ -15,7 +15,7 @@ The registry deliberately does not contain tool-specific logic.
 
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 
 Validator = Callable[
@@ -162,6 +162,6 @@ def get_tool(
 
     return ToolDefinition(
         name=name,
-        validate=validate,
-        execute=execute,
+        validate=cast("Validator", validate),
+        execute=cast("Handler", execute),
     )

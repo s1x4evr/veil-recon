@@ -336,7 +336,8 @@ def list_assets(
 def normalize_payload(source_tool: str, raw_payload: dict[str, Any]) -> dict[str, Any]:
     """Extract canonical, deterministic state from tool output."""
     base_tool = source_tool.strip().lower().split(":", 1)[0]
-    data = raw_payload.get("data") if isinstance(raw_payload.get("data"), dict) else raw_payload
+    embedded = raw_payload.get("data")
+    data: dict[str, Any] = embedded if isinstance(embedded, dict) else raw_payload
 
     if base_tool == "subfinder":
         subs = data.get("subdomains") or []
@@ -378,7 +379,10 @@ def normalize_payload(source_tool: str, raw_payload: dict[str, Any]) -> dict[str
         for p in probes:
             if not isinstance(p, dict):
                 continue
-            tls_info = p.get("tls") if isinstance(p.get("tls"), dict) else {}
+            tls_raw = p.get("tls")
+            tls_info: dict[str, Any] = tls_raw if isinstance(tls_raw, dict) else {}
+            fp_raw = tls_info.get("fingerprint_hash")
+            fp_map: dict[str, Any] = fp_raw if isinstance(fp_raw, dict) else {}
             endpoints.append({
                 "url": p.get("url", ""),
                 "status_code": p.get("status_code"),
@@ -388,11 +392,7 @@ def normalize_payload(source_tool: str, raw_payload: dict[str, Any]) -> dict[str
                 "tls_subject_cn": tls_info.get("subject_cn"),
                 "tls_issuer_org": tls_info.get("issuer_org"),
                 "tls_not_after": tls_info.get("not_after"),
-                "tls_fingerprint_sha256": (
-                    tls_info.get("fingerprint_hash", {}).get("sha256")
-                    if isinstance(tls_info.get("fingerprint_hash"), dict)
-                    else None
-                ),
+                "tls_fingerprint_sha256": fp_map.get("sha256"),
             })
         endpoints.sort(key=lambda x: str(x.get("url", "")))
         return {"endpoints": endpoints}
@@ -574,7 +574,8 @@ def record_snapshot(
     if not isinstance(raw_payload, dict):
         raise ValueError("raw_payload must be a dictionary")
 
-    inner = raw_payload.get("data") if isinstance(raw_payload.get("data"), dict) else raw_payload
+    inner_data = raw_payload.get("data")
+    inner: dict[str, Any] = inner_data if isinstance(inner_data, dict) else raw_payload
     if raw_payload.get("status") == "error" or inner.get("status") == "error":
         raise ValueError(
             f"Refusing to record snapshot from failed execution: {inner.get('error') or raw_payload.get('error')}"
@@ -781,7 +782,7 @@ def acknowledge_events(
             )
             return cur.rowcount
 
-        norm_target = target.strip().lower().rstrip(".")
+        norm_target = str(target or "").strip().lower().rstrip(".")
         cur = conn.execute(
             """
             UPDATE events

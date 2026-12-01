@@ -6,7 +6,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from mcp.server.fastmcp import FastMCP
+# mcp ставится только в контейнерный venv (requirements.txt) — на хосте его нет.
+from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
 
 API_URL = os.environ.get(
     "SCANNER_API_URL",
@@ -1105,7 +1106,7 @@ def bulk_dns(
       domains: List of domain names to resolve (e.g. ['example.com',
         'sub.example.com']).
   """
-  return execute_tool("bulk_dns", [domains], timeout=200.0)
+  return execute_tool("bulk_dns", list(domains), timeout=200.0)
 
 
 @mcp.tool()
@@ -1204,7 +1205,7 @@ def nmap(
 ) -> str:
   """Start an asynchronous Nmap scan using predefined security profiles.
 
-  Aggressive profiles (os, aggressive, vuln, vulners, vulscan, full-ports,
+  Aggressive profiles (os, aggressive, vuln, vulners, full-ports,
   ids-audit) require an operator confirmation token via confirm_token.
   Returns a job_id immediately — poll progress with nmap_status.
   """

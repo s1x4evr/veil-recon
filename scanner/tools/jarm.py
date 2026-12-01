@@ -62,7 +62,7 @@ def execute(args: list, timeout: int = 35) -> dict:
     cmd = [bin_to_use, "-r", "0", "-q", target_str]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         stdout = proc.stdout.strip()
         stderr = proc.stderr.strip()
 
