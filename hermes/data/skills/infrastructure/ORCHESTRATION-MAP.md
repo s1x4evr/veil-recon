@@ -2,7 +2,7 @@
 
 Единая карта маршрутизации, границ ответственности и межкилловых переходов для контура безопасности Hermes Agent (`scanner MCP v1.30.0 / fix×8`).
 
-**Версия / актуализировано:** 2026-11-30, scanner `1.30.0 / fix×8`; скиллы: `network-surface-recon` 2.3.4, `recon-triage` 2.1.2, `security-reporting` 1.0.2, `mcp-server-interaction` 2.1.1, `hermes-selfhost-ops` 1.0.0.
+**Версия / актуализировано:** 2026-12-01, scanner `1.30.0 / fix×8`; скиллы: `network-surface-recon` 2.4.0, `recon-triage` 2.1.2, `security-reporting` 1.0.2, `mcp-server-interaction` 2.1.1, `hermes-selfhost-ops` 1.1.0.
 
 ## 1. Архитектурная триада скиллов
 

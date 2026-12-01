@@ -3,7 +3,7 @@
 # For every profile: switch -> VERIFY switch applied -> warm-up -> 2 throughput runs + RTT.
 # Restores the chosen baseline profile at the end, and records rows to a CSV.
 #
-# Rules encoded (see network-surface-recon SKILL.md §5):
+# Rules encoded (see network-surface-recon SKILL.md §2.3 and ORCHESTRATION-MAP.md §4.3-4.4):
 #   1. A gateway_switch that returns healthy:true does NOT prove the tunnel moved.
 #      Poll gateway_status until active_profile == profile AND tunnel is fresh (uptime < 5 min)
 #      BEFORE any throughput measurement.
