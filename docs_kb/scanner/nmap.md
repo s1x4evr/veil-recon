@@ -1,7 +1,7 @@
 # nmap 7.94SVN — флаги + поведение привилегий (образ scanner)
 
 Бинарник: `/usr/bin/nmap` (apt `7.94+git20230807.3be01efb1+dfsg-3build2`).
-Данные: `/usr/share/nmap/scripts` — **606** NSE-скриптов, `nmap-service-probes`, `nmap-mac-prefixes` присутствуют.
+Данные: `/usr/share/nmap/scripts` — **605** NSE-скриптов, `nmap-service-probes`, `nmap-mac-prefixes` присутствуют.
 
 ## Target / discovery
 
@@ -51,6 +51,18 @@
 
 **Вывод для ревью:** nmap выбирает raw-режим по `euid`, а не по capabilities. Для SYN-скана под
 uid=1001 обязателен флаг `--privileged` (или `-sT`). `-sU`, `-sO`, `-O`, idle-скан попадают в тот же путь.
+
+## Скрипты: чего в образе нет (проверено в образе от 2026-12-01)
+
+| Скрипт | Факт |
+| --- | --- |
+| `vulscan` | ❌ **отсутствует**: это не NSE-скрипт, а отдельный пакет (`ncrack`-словари + `vulscan/` каталог), в образ его не кладут. `/usr/share/nmap/scripts/vulscan` → `No such file or directory` |
+| `vulners` | ✅ есть: `nmap --script-help vulners` → `Categories: vuln safe external` (требует сетевой доступ к api.vulners.com) |
+| Каталог NSE | `/usr/share/nmap/scripts` (apt-сборка), **605** файлов `.nse`; каталога `/opt/tools/nmap/scripts` в образе нет |
+
+**Вывод для ревью (SC-09):** обёртка `nmap_scan` в профиле `vulners` передаёт `--script vulners`
+(реально существующий скрипт), а не `vulscan` — иначе nmap падает на стадии загрузки скриптов.
+Профиль `vulners` требует подтверждения (`requires_confirmation=True`) и порта.
 
 ## Прочие факты
 

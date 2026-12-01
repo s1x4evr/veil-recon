@@ -29,7 +29,7 @@
 | `ffuf_status` | `ffuf_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `ffuf` (в URL задания обязателен маркер `FUZZ`); частичный результат — `partial`. Вне слота исполнения. |
 | `bulk_ip` | `bulk_ip(ips: list[str])` | `ips` | Параллельный триаж до 50 IPv4/IPv6 (BGPView, AbuseIPDB, abuse.ch). Всегда возвращает `"vt_checked": false`. |
 | `bulk_dns` | `bulk_dns(domains: list[str])` | `domains` | Параллельный DNS-резолвинг до 100 доменов (IDNA + фильтрация непубличных IP). |
-| `api_limits` | `api_limits(args: list[str] = None)` | — | Проверка остатка суточных/месячных квот (Censys, VT, AbuseIPDB, `abuse_ch`, `hibp` и др.). |
+| `api_limits` | `api_limits(args: list[str] = None)` | — | Проверка остатка суточных/месячных квот (Censys, VT, AbuseIPDB, `abuse_ch`, `xposedornot` и др.). |
 
 ---
 
@@ -74,7 +74,7 @@
 | `censys_view` | `censys_view(target: str)` | `target` | Просмотр сервисов/TLS хоста в Censys Platform API (1 кредит; проверять `api_limits`). Кэш TTL `604800 с` (7 сут). |
 | `censys_search` | `censys_search(query: str)` | `query` | Поисковый пивотинг Censys (1 кредит). Кэш TTL `86400 с` (24 ч). |
 | `email_harvest` | `email_harvest(url: str)` | `url` | Извлечение публичных email-адресов со страниц сайта. |
-| `email_breach_check` | `email_breach_check(email: str)` | `email` | Проверка email по публичным базам утечек (выдерживать паузу ~60с между вызовами). Квота `hibp` (XposedOrNot), при ошибке апстрима кредит возвращается. |
+| `email_breach_check` | `email_breach_check(email: str)` | `email` | Проверка email по публичным базам утечек (выдерживать паузу ~60с между вызовами). Квота `xposedornot` (фактический бэкенд — XposedOrNot, не HaveIBeenPwned), при ошибке апстрима кредит возвращается. |
 
 ---
 
@@ -83,7 +83,7 @@
 | :--- | :--- | :--- | :--- |
 | `curl` | `curl(url: str, head_only: bool = False, headers: list[str] = None)` | `url` | HTTP/HTTPS-запрос с IP-пиннингом (`--resolve`), до 10 заголовков `-H` (`<=1024` байт, `proxy-*` запрещены), без авто-редиректов. Ответ ограничен `--max-filesize`, в результате флаг `truncated`. |
 | `httpx` | `httpx(target: str, ports: str = None, headers: list[str] = None)` | `target` | Зондирование веб-технологий, кодов ответа и TLS-сертификатов (1 хост за вызов). При пиннинге IP на https SNI сохраняется через `-sni`; `-duc`/`-nc`; пустой список пробсов при ошибке TLS → `status: error` + `errors`, а не «веб-сервисов нет». |
-| `browser_fetch` | `browser_fetch(url: str, wait_selector: str = "")` | `url` | Рендер страницы в изолированном Chromium (DOM, антибот-статус, счётчики YM/GA). Пиннинг через `--host-resolver-rules=MAP <host> <ip>` (заголовок `Host` через `setExtraHTTPHeaders` запрещён Chromium), плюс `stealth` внутри `launch`, `?blockAds=true`, `--force-webrtc-ip-handling-policy` и `--disable-features=AsyncDns`. Реальный код цели берётся из заголовка Browserless `X-Response-Code` → поле `http_status` (`4xx/5xx` → `status: error`). |
+| `browser_fetch` | `browser_fetch(url: str, wait_selector: str = "")` | `url` | Рендер страницы в изолированном Chromium (DOM, антибот-статус, счётчики YM/GA). Пиннинг через `--host-resolver-rules=MAP <host> <ip>` (заголовок `Host` через `setExtraHTTPHeaders` запрещён Chromium), плюс `stealth` внутри `launch`, `?blockAds=true`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` и `--disable-features=AsyncDns`. Реальный код цели берётся из заголовка Browserless `X-Response-Code` → поле `http_status` (`4xx/5xx` → `status: error`, антибот-страница → `blocked`); в этом случае в ответе сохраняются `http_status`, `title` и фрагмент `html_preview` (`<=4000` симв., `html_preview_truncated`) — иначе диагностика WAF/Cloudflare-блокировок теряется. |
 | `html_artifacts` | `html_artifacts(url: str)` | `url` | Детерминированный парсер трекеров (YM/GA/GTM/VK), CMS-маркеров, телефонов и Schema.org. |
 | `favicon_hash` | `favicon_hash(target: str)` | `target` | Расчёт MurmurHash3 и MD5 фавиконки (поддерживает SNI, редиректы и self-signed TLS). |
 | `wafw00f` | `wafw00f(url: str)` | `url` | Идентификация WAF перед веб-приложением. https-цель НЕ переписывается на IP (`-sni` нет), только http пиннится через `Host`; полный набор дефолтных заголовков пишется во временный файл `-H`; `Site … appears to be down` → `status: error`. |

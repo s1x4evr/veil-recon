@@ -60,31 +60,33 @@
 ### 2. `scanner` (Движок разведки, EASM-память и MCP-сервер)
 * **Назначение:** Ядро сбора технических метрик, хранения исторических снапшотов и исполнения разведывательных запросов.
 * **Задачи:**
-  * **MCP-интерфейс (порт `8081`, `70` инструментов):** Экспорт типизированного API для сетевой разведки, OSINT, анализа угроз, криминалистики артефактов (`exiftool`, `gitleaks`), управления активами и управления VPN-шлюзом (`gateway_*`).
+  * **MCP-интерфейс (порт `8081`, `70` инструментов):** Экспорт типизированного API для сетевой разведки, OSINT, анализа угроз, криминалистики артефактов (`exiftool`, `gitleaks`), управления активами и управления VPN-шлюзом (`gateway_*`). Наружу публикуется только MCP: внутренний REST API (`:8080`) привязан к `127.0.0.1` (`SCANNER_API_HOST`) и недоступен ни с хоста, ни из соседних контейнеров.
   * **Дисциплина слотов и очереди:** Глобальный слот исполнения (`locks/execution.lock`) с динамическим TTL и `20` внеслоевыми MCP-инструментами (поллеры `*_status`, `asset_*`, `enrich_*`, `bulk_*`, `api_limits`, `speedtest`, `web_search`, `get_runbook`), работающими без блокировки на фоне асинхронных сканов (`naabu`, `nmap`, `subfinder`, `nuclei_audit`, `gobuster`, `ffuf`, `testssl`). Синхронные foreground-вызовы сериализуются в общей очереди MCP.
   * **EASM-персистентность и дельта-движок (`SQLite`):** Хранение реестра активов (`/opt/data/scanner/assets.db`) с типами (`domain`/`subdomain`/`ip`/`url`/`dns_record`), жизненным циклом (`active`/`superseded`/`archived`) и принадлежностью (`verified`/`observed`/`ignored`), нормализация снапшотов (с сохранением метаданных существующего актива при новых снимках) и автоматический расчёт дельты (`new_asset`, `port_opened`, `port_closed`, `dns_changed`, `tls_changed`, `policy_weakened`, `http_changed`).
-  * **Контроль квот и TTL-кэш:** Централизованный учёт суточных и месячных лимитов (`VirusTotal`, `Censys`, `AbuseIPDB`, `Shodan`, `URLScan`, `OTX`) с автоматическим возвратом квоты при сбоях апстрима, UTC-сбросом и SQLite TTL-кэшем.
-  * **Безопасность исполнения (подтверждено `51/51` тестами `pytest`):** Защита от SSRF и DNS-rebinding с IP-пиннингом (IPv4/IPv6), fail-closed проверка маршрута через VPN (`/proc/net/route`), строгие файловые allowlist-границы без `/tmp` и симлинков, одноразовые SQLite-токены подтверждения (`CNF-...`) для агрессивных профилей `nmap` и переключения VPN, редактирование секретов в `gitleaks` и маскирование паролей `usql`.
+  * **Контроль квот и TTL-кэш:** Централизованный учёт суточных и месячных лимитов (`VirusTotal`, `Censys`, `AbuseIPDB`, `Shodan`, `URLScan`, `OTX`, `abuse_ch`, `xposedornot`) с автоматическим возвратом квоты при сбоях апстрима, UTC-сбросом и SQLite TTL-кэшем. Имя ключа квоты отражает фактический бэкенд (`email_breach_check` — XposedOrNot, а не HaveIBeenPwned).
+  * **Безопасность исполнения (подтверждено `63/63` тестами `pytest`):** Защита от SSRF и DNS-rebinding с IP-пиннингом (IPv4/IPv6), fail-closed проверка маршрута через VPN (`/proc/net/route`) и обязательный `VPN_API_TOKEN`, строгие файловые allowlist-границы без `/tmp` и симлинков, одноразовые SQLite-токены подтверждения (`CNF-...`) для агрессивных профилей `nmap` и переключения VPN, редактирование секретов в `gitleaks` (реальный бинарник, dir-режим на не-git целях) и маскирование паролей `usql`. Байпасы `SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK` допустимы только в тестах и запрещены в deploy-контуре.
 
 ### 3. `searxng` (Приватный метапоисковик)
 * **Назначение:** Анонимный сбор контекстной информации из открытых поисковых систем (`Google CSE`, `Bing`, `Yahoo`, `Seznam`, `Yandex`) в JSON/HTML без профилирования.
-* **Задачи:** Поддержка MCP-инструмента `web_search` для поиска упоминаний доменов, учётных записей, цифровых отпечатков и утечек строго через общий VPN-шлюз.
+* **Задачи:** Поддержка MCP-инструмента `web_search` для поиска упоминаний доменов, учётных записей, цифровых отпечатков и утечек строго через общий VPN-шлюз. Встроенный `limiter` выключен осознанно (он отвечает `429` вместо JSON машинному клиенту): доступ ограничен `internal: true` сетью `hermes-scanner`, частота — параметром `request_interval` по каждому движку (`1.5–3.5 с`) и квотами сканера. Секрет подписи сессий — только из `SEARXNG_SECRET`, воркеры — `GRANIAN_WORKERS`/`GRANIAN_THREADS`.
 
 ### 4. `browser` (Headless Chromium / Browserless)
 * **Назначение:** Изолированный рендеринг веб-ресурсов в среде headless-браузера (`http://browser:3000`).
-* **Задачи:** Рендеринг SPA (включая ожидание селектора `wait_selector` в `browser_fetch`), извлечение трекинговых идентификаторов (Яндекс.Метрика, Google Analytics, VK Pixel), метатегов и детекция систем защиты (`Cloudflare Turnstile`, `DDoS-Guard`, `Qrator`, CAPTCHA) без автоматического обхода капч.
+* **Задачи:** Рендеринг SPA (включая ожидание селектора `wait_selector` в `browser_fetch`), извлечение трекинговых идентификаторов (Яндекс.Метрика, Google Analytics, VK Pixel), метатегов и детекция систем защиты (`Cloudflare Turnstile`, `DDoS-Guard`, `Qrator`, CAPTCHA) без автоматического обхода капч. Аргументы Chromium передаются в payload запроса (`?launch={...}`), т.к. Browserless v2 игнорирует `DEFAULT_LAUNCH_ARGS`: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-features=AsyncDns`, пиннинг цели через `--host-resolver-rules=MAP <host> <ip>`, плюс `stealth` и `blockAds`. Реальный код цели приходит в заголовке `X-Response-Code` → `http_status`; при `4xx`/`5xx` сохраняются `title` и фрагмент `html_preview` для диагностики WAF.
 
 ### 5. `vpn-gateway` (Сетевой шлюз)
 * **Назначение:** Централизованная точка анонимизации, авторотации и маршрутизации исходящего трафика.
 * **Задачи:**
   * Поддержание пула из `6` профилей AmneziaWG: `5` профилей с выходом через Cloudflare WARP (`01_awg_fr` — основной по умолчанию) и выделенный L3-профиль `06_awg_swe_no_WARP.conf` (`warp=off`) для достоверного сканирования портов и не-HTTP протоколов без ложных `SYN-ACK` от WARP.
-  * Роль шлюза по умолчанию и DNS-сервера (`172.30.0.2`) для подсети `vpn-gate_vpn-internal` с жёстким `iptables` Kill-Switch (`FORWARD DROP`).
+  * Роль шлюза по умолчанию и DNS-сервера (`172.30.0.2`) для подсети `vpn-gate_vpn-internal` с жёстким `iptables` Kill-Switch (`FORWARD DROP`). Управление шлюзом (`:8085`) защищено Bearer-токеном `VPN_API_TOKEN` (fail-closed: compose без него не стартует), адрес `172.30.0.2` зафиксирован как `VPN_GATEWAY_IP` и сверяется на стороне сканера через `EXPECTED_VPN_GATEWAY`.
 
 ---
 
 ## Сетевая маршрутизация и изоляция
 
 Для контейнеров, выполняющих внешние запросы (`scanner`, `browser`, `searxng`), переопределён маршрут по умолчанию и отключён Docker stub DNS (`127.0.0.11`):
+
+0. **Создание сетей (`bootstrap-networks.sh`):** все сети контура объявлены `external: true` и создаются отдельным скриптом — `vpn-gate_vpn-internal` (`172.30.0.0/24`, `internal: true`), `vpn-gate_vpn-egress` (`172.31.0.0/24`), `hermes-scanner` (`172.18.0.0/16`, `internal: true`), `hermes_default` (`172.19.0.0/16`). Скрипт идемпотентен (`--check`, `--recreate`) и печатает `PLAN` / `APPLIED` / `VERIFY`. Порядок запуска стеков: сети → `vpn-gateway` → `scanner` → `searxng` → `browser`. Сети `vpn-gate_vpn-internal` и `hermes-scanner` обязаны оставаться `internal: true` — иначе контейнеры получают прямой egress в обход шлюза.
 
 1. Контейнерам выделены статические адреса в сети `172.30.0.0/24` (`vpn-gateway`: `.2`, `scanner`: `.3`, `searxng`: `.4`, `browser`: `.10`), применены `cap_drop: ALL` с выдачей минимально необходимых привилегий (`NET_ADMIN` и др.) и `no-new-privileges:true`.
 2. Стартовые скрипты (`start-scanner.sh`, `start-searxng.sh`, `entrypoint.sh`) до запуска основных сервисов определяют интерфейс подсети VPN, заменяют маршрут по умолчанию и фиксируют `/etc/resolv.conf` на `172.30.0.2`:

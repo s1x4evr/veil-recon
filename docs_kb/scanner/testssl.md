@@ -1,4 +1,17 @@
-# testssl.sh 3.3dev — состояние в образе scanner: **СЛОМАН**
+# testssl.sh 3.3dev — состояние в образе scanner: **РАБОТАЕТ** (исправлено в Batch 3A, SC-01)
+
+> Ниже раздел «🔴 Факт отказа» описывает состояние **до** фикса (снимок 2026-11-30) — оставлен
+> как доказательная база. Актуальное состояние — в разделе «Состояние после пересборки».
+
+## Состояние после пересборки (образ от 2026-12-01, проверено в контейнере)
+
+| Пункт | Факт |
+| --- | --- |
+| `hexdump` | ✅ `/usr/bin/hexdump` — пакет `bsdextrautils 2.39.3-9ubuntu6.6` установлен в Dockerfile (строка с `SC-01`) |
+| `/opt/tools/bin/testssl --help` | ✅ **rc=0** (было 244) |
+| `/opt/tools/bin/testssl --version` | ✅ печатает `testssl.sh version 3.3dev` |
+| Пин версии | ✅ `ARG TESTSSL_REF=f14f6610b86fa76735ec935a9b9d165e1eec51ee`; сборка делает `git fetch --depth 1 origin $TESTSSL_REF` + `checkout --detach` и сверяет `rev-parse HEAD` с рефом |
+| Коммит в образе | `f14f6610b86fa76735ec935a9b9d165e1eec51ee`, `2026-11-25 16:16:28 +0100` |
 
 ## Что установлено
 
@@ -34,10 +47,10 @@ $ echo $?
 - В `wrappers/executor.py`/`tools/*` нельзя трактовать ненулевой exit testssl как «TLS-проблема хоста».
 - Диагностика в отчёте: «инструмент недоступен в образе», а не «цель не отвечает».
 
-## Как починить (для последующего этапа, сейчас код не трогаем)
+## Как было починено (сделано в Batch 3A)
 
-1. В `scanner/Dockerfile` в базовый `apt-get install` добавить `bsdextrautils`.
-2. Запиннить testssl на тег/коммит (`--branch` или `--commit` вместо плавающего `--depth 1`), иначе
-   поведение инструмента меняется при каждой пересборке.
-3. Добавить в блок «Bulletproof Tool verification» реальную проверку запуска (`testssl --help`),
-   а не только `command -v`.
+1. ✅ В `scanner/Dockerfile` в базовый `apt-get install` добавлен `bsdextrautils`.
+2. ✅ testssl запиннен на коммит (`ARG TESTSSL_REF` + `git checkout --detach` + проверка `rev-parse`)
+   вместо плавающего `--depth 1`.
+3. ⚠️ Проверка запуска (`testssl --help`) в блоке «Bulletproof Tool verification» — остаётся
+   желательной: сейчас блок проверяет только доступность бинарников.

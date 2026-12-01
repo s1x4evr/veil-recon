@@ -1,7 +1,8 @@
-# hermes — разбор `hermes/Data/config.yaml`
+# hermes — разбор `hermes/data/config.yaml`
 
-Файл: `hermes/Data/config.yaml` (337 строк, `_config_version: 54`).
-⚠️ Каталог в репозитории — `Data/`, а compose ссылается на `./data` (см. `runtime.md` §5).
+Файл: `hermes/data/config.yaml` (345 строк, `_config_version: 54`).
+Каталог — `data/` (раскладка `Data/` vs `./data` из старого замера исправлена). Секреты живут в
+`hermes/data/.env` (в репозиторий не коммитятся, шаблон — `data/.env.example`), см. `runtime.md` §5.
 
 ## 1. Модель и маршрутизация
 
@@ -104,8 +105,10 @@ mcp_servers:
 
 - Внешние проверки целей — **только** через MCP `scanner`; прямой выход с хоста Hermes
   (`curl`, `dig`, `nmap` в локальном `terminal`) к целям запрещён.
-- Общий каталог обмена — `./data` (в контейнере scanner — `/opt/data`); `exiftool`/`gitleaks`
-  принимают пути только внутри `/opt/data`.
+- Общий каталог обмена — именованный external volume `osint-uploads`: в контейнерах Hermes и
+  `scanner` он смонтирован в `/opt/data/uploads`. `exiftool` принимает пути только внутри
+  `/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools`; `gitleaks` — внутри `/opt/data/uploads`,
+  `/opt/data/scanner/repos`, `/opt/scanner`. Символьные ссылки и `/tmp` отвергаются валидацией.
 - Вызовы scanner MCP — строго последовательно, без параллельных сканов; асинхронные задачи:
   запуск → опрос `*_status`/`job_status` → следующий шаг.
 - Перед активным сканированием портов / не-HTTP сервисами / повторным JARM — переключение шлюза

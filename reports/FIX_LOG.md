@@ -663,3 +663,137 @@ Batch 3B): в контейнере `scanner` смонтирован только
 `searxng`, `browser` — `healthy`. Пробная мишень (`python3 /tmp/srv.py` на `127.0.0.1:8099`) и её
 артефакты в `/tmp` контейнера `scanner` удалены, процесс остановлен. Временный worktree `/tmp/b3bcheck`
 удалён (`git worktree list` — только основной). Сети и volumes не менялись.
+
+---
+
+# FIX_LOG — Batch 4 (квоты/браузер/регрессия + синхронизация документации, пересбор образа)
+
+Дата: 2026-12-01 (UTC). Диапазон: `wrappers/quotas.py`, `tools/{email_breach_check,browser,gitleaks}.py`,
+`scanner/Dockerfile`, `tests/test_security_gates.py`, `AGENTS.md`, `readme_*.md`, `docs_kb/`,
+`data/skills/infrastructure/*/references/`.
+
+## 1. Итог
+
+| Пункт | Результат |
+| --- | --- |
+| Код | 4 файла: ключ квоты `hibp` → `xposedornot`, политика WebRTC в Chromium, сохранение диагностики на 4xx/5xx, уточнение docstring gitleaks |
+| Регрессия | **+8 тестов** (`55 → 63`), все проходят внутри образа |
+| Документация | `AGENTS.md`, 5 `readme_*.md`, 2 reference-а скиллов, 10 файлов `docs_kb/` + `INDEX.md` |
+| Образ | `scanner-scanner:latest` пересобран (`fe39de0fa2f3`, 3.05 GB), тесты внутри образа — `63 passed` |
+| MCP-контракт | `@mcp.tool()` — **70** (без изменений signatures) |
+| Линтеры | `ruff` — чисто; `pyright` (изменённые файлы) — 0 errors; `yamllint` (compose+policy) — чисто; `shellcheck` (5 core-скриптов) — чисто; `hadolint scanner/Dockerfile` — чисто |
+
+## 2. Что изменено по существу
+
+### 2.1. Ключ квоты назван по реальному бэкенду (SC-15, продолжение)
+
+`wrappers/quotas.py`: `"hibp"` → `"xposedornot"` (`limit 100/day`, `min_interval 1.0`);
+`tools/email_breach_check.py`: `QUOTA_SERVICE = "xposedornot"`.
+
+Причина: `email_breach_check` ходит в `api.xposedornot.com`, а не в `api.haveibeenpwned.com`;
+`hibp` — род операций, а не бэкенд. Имя сервиса попадает в вывод `api_limits`, поэтому
+«чистый» ответ по ключу `hibp` вводил в заблуждение при планировании бюджета. Список квот:
+`censys`, `virustotal`, `abuseipdb`, `urlscan`, `otx`, `circl`, `abuse_ch`, `xposedornot`.
+
+### 2.2. Chromium: более строгая политика WebRTC (SC-13)
+
+`tools/browser.py`: `--force-webrtc-ip-handling-policy=default_public_interface_only` →
+`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`.
+
+`default_public_interface_only` всё ещё допускает `local`/`private` ICE-кандидаты (т.е. адреса
+`172.30.0.x`/`172.31.0.x` наружу при прямом UDP мимо прокси). `disable_non_proxied_udp` запрещает
+UDP-кандидаты вне прокси — утечка реального адреса контейнера через WebRTC исключается. Флаг
+принимается browserless 2.64.4 (проверено живым `POST /content?launch=…` при поднятом
+`vpn-gateway`: ответ цели пришёл, `X-Response-Code` корректный, ошибок запуска Chromium в логе
+`browser` нет).
+
+### 2.3. `browser_fetch`: диагностика на страницах блокировок (BR-03, продолжение)
+
+`tools/browser.py`: константа `MAX_ERROR_HTML_CHARS = 4000`; при `overall != "success"` в ответ
+добавляются `html_preview` (первые 4000 символов сырого HTML) и `html_preview_truncated`.
+
+Раньше при 403/404/500 вырезались `http_status`+`title`+HTML целиком и оставалась только
+текстовая выжимка: в ней нет `cf-ray`, `data-captcha`, классов WAF — отличить «цель жива, но
+закрыта антиботом» от «цель мертва» было нельзя. Статус обёртки (`success`/`error`/`blocked`) и
+`error = "Target responded HTTP <code>"` сохранены как раньше.
+
+### 2.4. gitleaks: уточнение формулировки о `detect`
+
+`tools/gitleaks.py` (docstring `_build_command`): убрана неточная формулировка «`detect --source`
+удалён». Замер в образе: `detect` **не удалён**, а скрыт из `gitleaks -h`; на не-git цели он даёт
+`0 commits scanned / no leaks found` при **rc=0** — ложный негатив. Режим в обёртке выбирается по
+наличию `.git` (`git`/`dir`), с откатом на `dir` при сбое git-режима — поведение не менялось.
+
+### 2.5. `scanner/Dockerfile`: конфиг-контракт внутри образа
+
+Добавлены `COPY docker-compose.yml` и `COPY .env.example` в `/opt/scanner`. Нужно, чтобы
+регрессионный гейт конфигурации (SC-10/SC-12/SC-16: `SCANNER_API_HOST=127.0.0.1`, отсутствие
+`SKIP_VPN_*` в манифесте, fail-closed `VPN_API_TOKEN`) проверялся **в образе**, а не только на хосте.
+В файлах только `${VAR}`-плейсхолдеры — секретов нет (инвариант №5).
+
+### 2.6. Регрессионные тесты (`scanner/tests/test_security_gates.py`, +8)
+
+| Тест | Что держит |
+| --- | --- |
+| `test_batch4_gitleaks_dir_mode_on_non_git_tree_strips_raw_secret` | реальным бинарником: не-git цель → `scan_mode == "dir"`, секрет найден и замаскирован |
+| `test_batch4_policy_requires_vpn_for_every_network_tool` | `configs/policy.yaml`: у каждого сетевого инструмента требуется VPN-гейт |
+| `test_batch4_compose_binds_api_to_loopback_and_keeps_vpn_gates` | compose: `SCANNER_API_HOST=127.0.0.1`, `VPN_API_TOKEN` без дефолта, нет `SKIP_VPN_*` |
+| `test_batch4_httpx_restores_sni_and_reports_probe_errors` | `httpx`: `-sni` возвращается, ошибки пробов не молчат |
+| `test_batch4_ffuf_adds_sni_only_when_fuzz_absent_from_hostname` | `ffuf`: `-sni` только когда подстановка не ломает fuzz-хост |
+| `test_batch4_jobs_retention_keeps_active_jobs_with_old_mtime` | retention `api/jobs.py` не выкидывает активные задачи с древним mtime |
+| `test_batch4_quota_key_matches_real_breach_backend` | ключ квоты `xposedornot` и в `SERVICE_CONFIGS`, и в `QUOTA_SERVICE` |
+| `test_batch4_browser_keeps_diagnostics_on_waf_and_error_pages` | `http_status`/`title`/`html_preview` сохраняются на 4xx/5xx |
+
+## 3. Проверки (Definition of Done)
+
+```text
+# внутри пересобранного образа (без volume-монтирования кода)
+$ docker run --rm --entrypoint /opt/venv/bin/python3 scanner-scanner:latest \
+    -m pytest /opt/scanner/tests/test_security_gates.py -q
+63 passed in 1.71s
+
+# то же в работающем контейнере (код через docker cp) — 63 passed
+
+$ ruff check scanner/                      → All checks passed!
+$ pyright <5 изменённых .py>               → 0 errors, 0 warnings
+$ yamllint -c .yamllint <все *.yml/*.yaml> → чисто для compose/policy/runbooks Batch 4
+$ shellcheck bootstrap-networks.sh browser/entrypoint.sh scanner/start-scanner.sh
+             searxng/start-searxng.sh vpn-gateway/scripts/entrypoint.sh   → чисто
+$ hadolint scanner/Dockerfile              → чисто
+$ python3 -c '…@mcp.tool()…'               → 70
+$ docker compose build                     → Image scanner-scanner Built (fe39de0fa2f3)
+```
+
+## 4. Отклонения и замечания
+
+1. **`SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK` оставлены в коде** (по согласованию): на них
+   держатся тесты, не требующие поднятого шлюза. Ограничение зафиксировано документально
+   (`AGENTS.md`, `readme_scanner.md`) и машинно: тест запрещает появление этих переменных в
+   `scanner/docker-compose.yml`.
+2. **Формулировка про gitleaks `detect` в коде была неточной** — исправлена (см. §2.4); поведение
+   обёртки не менялось.
+3. **`yamllint` — 3 предсуществующие ошибки** (`new-line-at-end-of-file`) в
+   `scanner/configs/runbooks/{delta-watch,domain-baseline,ip-triage}.yaml`: файлы не входили в
+   Batch 4, не трогал.
+4. **`shellcheck` — warnings только в скилловых скриптах**
+   (`…/scripts/bench_all.sh`: SC2034/SC2129, `setup-warp-split.sh`: SC1090/SC2153) — вне объёма батча.
+5. **`hermes` не поднимается без секретов**: `docker compose config` в `hermes/` падает на
+   отсутствующем `hermes/data/.env` (в репозитории только `.env.example`). Раскладка `Data/` vs
+   `./data` из старого замера `docs_kb` исправлена — запись про неё обновлена.
+6. **`vpn-gateway` не запущен** (`Exited (0) 4 hours ago`) — живые внешние пробы в конце батча
+   недоступны (`POST /content` → 500 от browserless). Все пробы флагов Chromium и `X-Response-Code`
+   выполнены ранее, пока шлюз был поднят; остальное закрыто моками и локальными мишенями.
+7. **Работающий контейнер `scanner` остался на старом образе** (`e71d444e278e`), новый — `fe39de0fa2f3`.
+   Пересоздание контейнера требует `VPN_API_TOKEN` (в `scanner/.env` его нет; сборка выполнялась с
+   одноразовым плейсхолдером для интерполяции compose, в образ он не попадает). Действие требует
+   подтверждения: при другом токене авторизация `scanner → vpn-gateway` разъедется.
+
+## 5. Состояние хоста после Batch 4
+
+Образ `scanner-scanner:latest` пересобран (`fe39de0fa2f3`, 3.05 GB, 2026-12-01), в него попали код
+Batch 3B/4 и конфиг-манифесты (`/opt/scanner/docker-compose.yml`, `/opt/scanner/.env.example`).
+Контейнеры `scanner`, `searxng`, `browser` — `healthy` (в `docker ps`), `vpn-gateway` — остановлен
+оператором. Сети и volumes не менялись; `bootstrap-networks.sh` не запускался. Временные файлы
+проб — в `/tmp` хоста (`b4_browser_flag.py`, `b4_build.log`, `head_tests.py`), артефактов внутри
+контейнеров не осталось. Незакоммиченными до Batch 4 оставались только файлы этого батча
+(25 файлов, `git status` перед коммитом).

@@ -50,21 +50,30 @@ exec su -s /bin/bash blessuser -c "export PATH='$PATH'; exec /usr/bin/dumb-init 
 | `container_name` | `browser` |
 | `dns` | `172.30.0.2` |
 | `cap_drop: ALL` + `cap_add` | `NET_ADMIN, SETUID, SETGID` |
+| `security_opt` | `no-new-privileges:true` (добавлено в Batch 3B, BR-05) |
 | `shm_size` / `mem_limit` | `512mb` / `1280m` |
 | `ports` | не заданы (доступ только из `vpn-gate_vpn-internal`) |
 | healthcheck | `curl -fsS http://127.0.0.1:3000/json/version`, 30s/5s/3, `start_period: 15s` |
 | network | `vpn-internal` (external `vpn-gate_vpn-internal`), `172.30.0.10` |
 
-## 4. 🔴 Мёртвые переменные окружения
+## 4. Мёртвые переменные окружения (закрыто в Batch 3B, BR-04)
 
-Проверено подменой значений и чтением `GET /config?token=…`:
+Изначально (состояние до фикса) проверено подменой значений и чтением `GET /config?token=…`:
 
-| Env в compose | Эффект |
+| Env в compose (было) | Эффект (было) |
 | --- | --- |
-| `MAX_CONCURRENT_SESSIONS=2` | ✅ применяется → `"concurrent": 2` (при `=3` → `3`) |
-| `CONNECTION_TIMEOUT=30000` | ✅ применяется → `"timeout": 12345` при проверке другим значением |
-| `MAX_QUEUE_LENGTH=5` | ❌ **не применяется**: `"queued"` остаётся **10** (в browserless v2 имя — `QUEUED`) |
-| `REJECT_UNAUTHORIZED`, `ENABLE_DEBUGGER`, `DEFAULT_BLOCK_ADS`, `DEFAULT_STEALTH`, `DEFAULT_LAUNCH_ARGS` | ❌ не отражаются в `/config` (имена времён browserless v1) |
+| `MAX_CONCURRENT_SESSIONS=2` | ✅ применялся → `"concurrent": 2` (при `=3` → `3`) |
+| `CONNECTION_TIMEOUT=30000` | ✅ применялся → `"timeout": 12345` при проверке другим значением |
+| `MAX_QUEUE_LENGTH=5` | ❌ **не применялся**: `"queued"` оставалось **10** (в browserless v2 имя — `QUEUED`) |
+| `REJECT_UNAUTHORIZED`, `ENABLE_DEBUGGER`, `DEFAULT_BLOCK_ADS`, `DEFAULT_STEALTH`, `DEFAULT_LAUNCH_ARGS` | ❌ не отражались в `/config` (имена времён browserless v1) |
+
+**Что сделано:** `MAX_CONCURRENT_SESSIONS`→`CONCURRENT`, `MAX_QUEUE_LENGTH`→`QUEUED`,
+`CONNECTION_TIMEOUT`→`TIMEOUT`; удалены `REJECT_UNAUTHORIZED`, `ENABLE_DEBUGGER`,
+`DEFAULT_BLOCK_ADS`, `DEFAULT_STEALTH`, `DEFAULT_LAUNCH_ARGS` (набор флагов задаётся
+per-request в `launch.args` из `scanner/tools/browser.py`).
+
+**Замер после пересборки (2026-12-01, живой `GET /config`):** `"concurrent": 2`, `"queued": 5`,
+`"timeout": 30000` — переменные применяются.
 
 Дефолты browserless 2.64.4 из `/config`: `allowCORS: false`, `allowFileProtocol: false`,
 `allowGetCalls: false`, `concurrent: 10`, `queued: 10`, `timeout: 30000`, `retries: 5`,

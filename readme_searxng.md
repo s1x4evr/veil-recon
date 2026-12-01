@@ -10,6 +10,7 @@
 
 * **Выход в интернет (`vpn-gate_vpn-internal`):** статический IP `172.30.0.4`.
 * **Сервисная шина (`hermes-scanner`):** сетевые алиасы `searxng` и `searxng-api` (порт `8080`), по которым к движку обращается инструмент `web_search` контейнера `scanner` (имя `searxng` дополнительно прописывается в `/etc/hosts` в `start-scanner.sh`).
+* **Обе сети `external: true`:** их создаёт `bootstrap-networks.sh` (`hermes-scanner` — `172.18.0.0/16`, `internal: true`). Это не формальность: если сеть соберётся не-internal, контейнеры получат маршрут `default via 172.18.0.1` и прямой egress в обход `vpn-gateway` (X-01).
 * **Принудительная маршрутизация (`start-searxng.sh`):**
   1. Динамически определяет интерфейс до `172.30.0.2` и заменяет маршрут по умолчанию: `ip route replace default via 172.30.0.2 dev <iface>`.
   2. Перезаписывает `/etc/resolv.conf` напрямую на `nameserver 172.30.0.2` (`options ndots:0`), отключая Docker stub DNS (`127.0.0.11`).
@@ -20,7 +21,13 @@
 
 ## 2. Поисковый профиль (`searxng/settings.yml`)
 
-Конфигурация оптимизирована для стабильной машинной выдачи (`default_lang: "ru"`, форматы `html` и `json`, отключённый rate-limiter `limiter: false` для внутренних запросов):
+Конфигурация оптимизирована для стабильной машинной выдачи (`default_lang: "ru"`, форматы `html` и `json`).
+
+### Rate-limiting и антибот (`server.limiter`)
+
+* **`limiter: false` — осознанное решение (SX-04), а не забытая настройка.** Встроенный limiter SearXNG считает запросы по IP источника и отвечает `429` (HTML) вместо JSON, что ломает машинный клиент `web_search`. Сеть `hermes-scanner` делается `internal: true` (см. `bootstrap-networks.sh`), то есть доступ к `:8080` возможен только из контейнеров контура.
+* **Реальное ограничение источника — `request_interval` по каждому движку** (`1.5 s` bing/yahoo, `2.0 s` seznam, `3.5 s` yandex) плюс суточные квоты сканера (`wrappers/quotas.py`) и kill-switch на `vpn-gateway`.
+* **`server_image_cache`/bot detection (`server.botdetection`)** не включаются: запросы приходят из одной внутренней подсети, и эвристики по IP начали бы отбраковывать легитимный трафик сканера. Антибот-защита на уровне поисковых бэкендов обеспечивается ядром `google_cse` и отключением проблемных движков (см. ниже).
 
 ### Активные поисковые бэкенды (боевое ядро)
 
@@ -52,7 +59,8 @@
 ## 3. Ресурсы и безопасность контейнера
 
 * **Лимит памяти:** `mem_limit: 512m`
-* **Воркеры uWSGI:** `UWSGI_WORKERS=4`, `UWSGI_THREADS=4`
+* **Воркеры приложения:** `GRANIAN_WORKERS=4`, `GRANIAN_THREADS=4` (SX-02: образ запускает Granian, `UWSGI_WORKERS`/`UWSGI_THREADS` были мёртвыми переменными и ничего не настраивали).
+* **Секрет подписи:** `SEARXNG_SECRET` обязателен и берётся только из `searxng/.env` (compose с `:?`); в `settings.yml` `secret_key` отсутствует намеренно (SX-01) — публичный плейсхолдер в репозитории подписывал сессии и CSRF известным значением.
 * **Привилегии:** `cap_drop: [ALL]`, выданы только минимально необходимые `NET_ADMIN` (смена маршрута), `SETUID`, `SETGID`, `CHOWN` и флаг `no-new-privileges:true`.
 * **Healthcheck:** `wget -q --spider http://127.0.0.1:8080/healthz` каждые `30s`.
 

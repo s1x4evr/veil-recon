@@ -43,6 +43,29 @@
 | `--follow-symlinks` | **сканировать файлы, на которые указывают symlink'ы** |
 | `--platform` | `github` \| `gitlab` (для генерации ссылок) |
 
+## `detect` на не-git цели: ложный негатив (проверено в образе 2026-12-01)
+
+```text
+$ gitleaks detect --source <не-git каталог с ghp_-токеном>
+INF 0 commits scanned.
+INF scanned ~0 bytes (0) in 175ms
+INF no leaks found            # rc=0 — секрет не найден, хотя файл с секретом есть
+
+$ gitleaks detect --source <тот же каталог> --no-git
+WRN leaks found: 1
+
+$ gitleaks dir <тот же каталог>
+WRN leaks found: 1
+```
+
+⚠️ `detect` не удалён, а **скрыт** из `gitleaks -h`; его дефолтный путь — git-история. На не-git
+c цели он даёт «0 commits scanned / no leaks found» с rc=0, то есть **молча ничего не находит**.
+
+Как поступает обёртка `scanner/tools/gitleaks.py` (проверено тестом
+`test_batch4_gitleaks_dir_mode_on_non_git_tree_strips_raw_secret`): цель определяется по наличию
+`.git` (`git`/`dir`), при сбое git-режима — автоматический откат на `dir`; в команде всегда
+`--redact`, а сырое совпадение дополнительно вырезается на парсинге, если `--redact` не применился.
+
 ## Факты / риски для ревью
 
 - ⚠️ `--follow-symlinks` ломает контур allowlist-ов (`validate_path_within` без symlink'ов): если обёртка

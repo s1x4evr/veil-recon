@@ -308,6 +308,14 @@ COPY tools /opt/scanner/tools
 COPY tests /opt/scanner/tests
 COPY scanner_mcp /opt/scanner/scanner_mcp
 
+# Batch 4: манифест compose и шаблон .env нужны регрессионному гейту
+# tests/test_security_gates.py (SC-10/SC-12/SC-16): контракт конфигурации —
+# SCANNER_API_HOST=127.0.0.1, отсутствие SKIP_VPN_* байпасов, fail-closed
+# VPN_API_TOKEN — проверяется внутри образа, а не только на хосте.
+# Значения в файле — только `${VAR}`-плейсхолдеры, секретов нет (инвариант №5).
+COPY docker-compose.yml /opt/scanner/docker-compose.yml
+COPY .env.example /opt/scanner/.env.example
+
 
 # ------------------------------------------------------------
 # Bulletproof Tool verification

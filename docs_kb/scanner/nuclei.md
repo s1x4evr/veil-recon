@@ -2,12 +2,21 @@
 
 Бинарник: `/opt/tools/bin/nuclei`. `nuclei -version` → `Nuclei Engine Version: v3.11.1`.
 
-## 🔴 Критично для этого образа
+## Шаблоны в образе (состояние после Batch 3A — было критично)
 
-**`nuclei-templates` в образе НЕТ**: `/root/nuclei-templates` и `/opt/tools/data/nuclei-templates` отсутствуют,
-`/root/.config/nuclei` отсутствует. Без шаблонов скан не находит ни одного шаблона и при первом запуске
-пытается скачать их из GitHub (нужен egress + явный `-ud <путь>` на записываемый каталог).
-Проверять наличие шаблонов до запуска `nuclei_audit`.
+**Снимок 2026-11-30 (до фикса):** `/root/nuclei-templates` и `/opt/tools/data/nuclei-templates`
+отсутствовали, `/root/.config/nuclei` отсутствовал — скан не находил шаблонов и при первом запуске
+пытался скачать их из GitHub.
+
+**Актуально (образ от 2026-12-01, проверено в контейнере):**
+
+| Пункт | Факт |
+| --- | --- |
+| Каталог шаблонов | `/opt/tools/nuclei-templates` — **13510** `.yaml` (дерево `http/`, `cves/`, `cnvd/`, `credential-stuffing/`, …) |
+| Пин версии | `ARG NUCLEI_TEMPLATES_VERSION=v10.4.7` в `scanner/Dockerfile` |
+| Путь в обёртке | `NUCLEI_TEMPLATES_DIR = "/opt/tools/nuclei-templates"` (`scanner/tools/nuclei_audit.py`) |
+| Обновление из сети | обёртка всегда передаёт `-duc` — шаблоны из интернета не подтягиваются |
+| `-project-path` | обёртка задаёт явно (дефолт nuclei — `/tmp`, запрещён политиками allowlist) |
 
 ## TARGET
 

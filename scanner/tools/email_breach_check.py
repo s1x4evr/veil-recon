@@ -17,7 +17,9 @@ DEFAULT_TIMEOUT = 10
 EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
 
 # SC-15: XposedOrNot (HIBP-style) lookups were the last unthrottled external API.
-QUOTA_SERVICE = "hibp"
+# Квота названа по реальному бэкенду (api.xposedornot.com), а не по аббревиатуре hibp:
+# HaveIBeenPwned к этому эндпоинту отношения не имеет.
+QUOTA_SERVICE = "xposedornot"
 
 
 def validate(args: list) -> list:

@@ -89,12 +89,18 @@ Cloudflare WARP (`01`–`05`) работает как прозрачный L4 TC
 | Переменная | Значение по умолчанию | Описание |
 | :--- | :--- | :--- |
 | `VPN_API_PORT` | `8085` | Порт управления REST API внутри сети |
-| `VPN_API_TOKEN` | обязателен для `scanner` | Bearer-токен для авторизации запросов к API |
+| `VPN_API_TOKEN` | обязателен (`${VPN_API_TOKEN:?...}`) | Bearer-токен для авторизации запросов к API. Один и тот же секрет нужен в `vpn-gateway/.env` и `scanner/.env`; без него compose не поднимает стек (VG-03), а `tools/vpn_ctl.py` всё равно отказал бы валидацией |
 | `VPN_DNS_UPSTREAMS` | `1.1.1.1,9.9.9.9` | Upstream DNS-серверы для `dnsmasq` |
 | `VPN_MTU` | `1280` | MTU интерфейса `wg0` |
 | `VPN_CHECK_INTERVAL` | `5` | Пауза между циклами healthcheck (сек) |
 | `VPN_FAIL_THRESHOLD` | `2` | Порог ошибок до запуска `rotate_to_next_profile()` |
 | `VPN_PROBE_TIMEOUT` | `2.5` | Таймаут каждой probe-попытки (сек) |
+| `VPN_PROBE_URLS` | `https://1.1.1.1/cdn-cgi/trace,https://ifconfig.me/ip,https://api.ipify.org` | Точки проверки живости туннеля и фиксировании exit IP (VG-09/VG-14) |
+| `VPN_TLS_VERIFY` | `1` | Проверка TLS-цепочки при probe-запросах и вызовах API |
+| `VPN_INTERNAL_SUBNET` | `172.30.0.0/24` | Явная роль внутренней сети (вместо вывода из «маршрута по умолчанию», VG-05) |
+| `VPN_EGRESS_SUBNET` | `172.31.0.0/24` | Явная роль egress-сети к пиру AmneziaWG |
+| `VPN_GATEWAY_IP` | `172.30.0.2` | Адрес шлюза во внутренней сети: его ожидает `EXPECTED_VPN_GATEWAY` в `scanner` и его же использует `VPN_GATEWAY_IP` на стороне сканера |
+| `VPN_SERVICE_HOSTS` | `scanner=172.30.0.3,searxng=172.30.0.4,browser=172.30.0.10` | Статические A-записи контура в `dnsmasq` (X-04) |
 | `VPN_DEFAULT_PROFILE` | `01_awg_fr.conf` | Стартовый профиль при инициализации контейнера |
 | `VPN_PROFILES_DIR` | `/etc/amnezia/profiles` | Директория с `.conf` файлами AmneziaWG |
 | `VPN_STATE_FILE` | `/var/lib/amnezia/state.json` | Файл персистентного состояния (в volume `vpn-gateway-state`) |

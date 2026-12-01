@@ -35,9 +35,9 @@
 
 🔴 `tirith` отсутствует → pre-exec security scanning (`security.tirith_*`, env `TIRITH_ENABLED`,
 `TIRITH_BIN`, `TIRITH_TIMEOUT`, `TIRITH_FAIL_OPEN`) в этом образе **не активен**, хотя в
-`Data/config.yaml` он описан как «enabled by default when the tirith binary is available».
+`data/config.yaml` он описан как «enabled by default when the tirith binary is available».
 
-🔴 В `Data/config.yaml` персона прописывает локальный `terminal` для «офлайн-анализа дампов
+🔴 В `data/config.yaml` персона прописывает локальный `terminal` для «офлайн-анализа дампов
 (`tshark`, `tcpdump`, Python-скрипты)», но `tshark`/`tcpdump` в образе **не установлены** —
 инструкции агенту ссылаются на несуществующие бинарники.
 
@@ -72,30 +72,35 @@ hermes gateway [-h] [--accept-hooks]
 `run` — «Run gateway in foreground (recommended for WSL and Docker)» — именно он стоит в compose
 `command: [gateway, run]`.
 
-## 5. compose (`hermes/docker-compose.yml`)
+## 5. compose (`hermes/docker-compose.yml`) — состояние после Batch 1–3B
 
 | Пункт | Значение |
 | --- | --- |
 | `image` | `nousresearch/hermes-agent:latest` (плавающий тег) |
 | `environment` | `HERMES_UID=10000`, `HERMES_GID=10000` |
-| `env_file` | `./data/.env` |
+| `env_file` | `./data/.env` — **обязателен** (HM-02): без него `docker compose config` падает ещё до старта |
+| `cap_drop` / `cap_add` | `ALL` / `CHOWN, SETUID, SETGID, FOWNER, DAC_OVERRIDE` (HM-08: полный `cap_drop: ALL` ломает s6-overlay-ремап UID/GID и `chown /opt/data`) |
 | `security_opt` | `no-new-privileges:true` |
-| `volumes` | `./data:/opt/data` |
+| `mem_limit` / `cpus` / `pids_limit` | `2g` / `2.0` / `512` (образ 4.66 GB с терминалом) |
+| `healthcheck` | `pgrep -f 'hermes_cl[i].main'` — `hermes gateway status` возвращает rc=0 и когда демон не запущен; паттерн в скобках нужен, чтобы `pgrep` не находил собственную командную строку |
+| `volumes` | `./data:/opt/data` + `osint-uploads:/opt/data/uploads` (HM-05: тот же external volume, что у `scanner`) |
 | `command` | `gateway run` |
-| networks | `hermes_default` (`gw_priority: 100`), `hermes-scanner` (`gw_priority: 0`) |
+| networks | `hermes_default` (`gw_priority: 100`, **не** internal — агенту штатно нужен прямой выход к LLM-API и Telegram Bot API), `hermes-scanner` (`gw_priority: 0`, internal, шлюз `172.30.0.2`) — HM-07 |
+| `networks` / `volumes` верхнего уровня | все `external: true` — создаются `bootstrap-networks.sh` до `docker compose up` |
 
-🔴 **Раскладка каталога:** в репозитории каталог называется `Data/` (с заглавной), а compose ссылается
-на `./data`. Проверка `docker compose config` в `hermes/` падает:
+⚠️ **Что всё ещё мешает подъёму** (проверено 2026-12-01): каталог называется `data/` (раскладка `Data/` vs `./data`
+из старого замера исправлена), но секреты в репозиторий не коммитятся — `hermes/data/.env` отсутствует:
 
 ```text
+$ docker compose config
 env file /home/ubuntu/scanner/work/hermes/data/.env not found:
 stat /home/ubuntu/scanner/work/hermes/data/.env: no such file or directory
 exit=1
 ```
 
-На Linux это регистрозависимо: либо каталог нужно переименовать в `data/`, либо поправить compose.
-Сейчас `hermes` в этом checkout **не поднимается** через `docker compose`.
+Порядок подъёма: `bootstrap-networks.sh` → `cp hermes/data/.env.example hermes/data/.env` (заполнить ключи,
+`chmod 600`) → `docker compose -f hermes/docker-compose.yml up -d`.
 
 ## 6. См. также
 
-`docs_kb/hermes/config.md` — разбор `hermes/Data/config.yaml` (MCP, terminal, routing, security).
+`docs_kb/hermes/config.md` — разбор `hermes/data/config.yaml` (MCP, terminal, routing, security).

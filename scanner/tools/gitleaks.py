@@ -39,7 +39,11 @@ def _build_command(
     target_path: str,
     report_path: str,
 ) -> list[str]:
-    """gitleaks >= 8.23: цель — позиционный аргумент (`git`/`dir`), `detect --source` удалён."""
+    """gitleaks 8.30.1: цель — позиционный аргумент (`git`/`dir`).
+
+    `detect` скрыт из `-h` и на не-git цели печатает «0 commits scanned /
+    no leaks found» с rc=0 — ложный негатив, поэтому режим выбирается по `.git`.
+    """
     return [
         binary,
         "git" if scan_mode == "git" else "dir",

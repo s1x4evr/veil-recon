@@ -8,10 +8,13 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 from subprocess import TimeoutExpired
 import time
+import urllib.parse
 from unittest.mock import MagicMock, patch
 import pytest
+import yaml
 
 from api.jobs import Job, JobManager
 from scanner_mcp import server as mcp_server
@@ -817,8 +820,9 @@ def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip(tmp_path, monke
         assert eb_res["breached"] is False
         assert eb_res["breach_count"] == 0
 
-    # SC-15: hibp (XposedOrNot) now consumes a quota credit.
-    assert quotas_mod.get_all_quotas()["hibp"]["spent"] == 1
+    # SC-15: xposedornot (real backend of email_breach_check) consumes a quota credit.
+    assert quotas_mod.get_all_quotas()["xposedornot"]["spent"] == 1
+    assert "hibp" not in quotas_mod.SERVICE_CONFIGS
 
     def fake_nested_unverified(tool, args, timeout=5, parent_tool=""):
         if tool == "abuseipdb_check":
@@ -1167,3 +1171,277 @@ def test_batch3b_curl_size_cap_and_browser_launch_contract(monkeypatch):
         # SC-20 analogue: browserless answers 200 even when the target 404s.
         assert b_res["http_status"] == 404
         assert b_res["status"] == "error"
+
+
+# ==============================================================================
+# 8. Batch 4 — регрессионные гейты по фиксам Batches 1–3B
+# ==============================================================================
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Инструменты без внешнего egress: читают локальные job-файлы / SQLite / файлы,
+# либо ходят во внутреннюю сеть контура (vpn_ctl). Только у них допустим
+# vpn_required: false (SC-11); любой новый сетевой инструмент обязан быть true.
+LOCAL_ONLY_TOOLS = {
+    "nmap_status", "subfinder_status", "naabu_status", "nuclei_status",
+    "gobuster_status", "ffuf_status", "testssl_status",
+    "api_limits", "exiftool", "gitleaks", "vpn_ctl",
+    "asset_manage", "asset_snapshot", "asset_diff", "get_runbook",
+}
+
+
+def test_batch4_gitleaks_dir_mode_on_non_git_tree_strips_raw_secret(tmp_path: Path):
+    """SC-03: реальным бинарником, не моком: не-git цель -> dir-режим, секрет найден и замаскирован."""
+    binary = shutil.which("gitleaks") or "/opt/tools/bin/gitleaks"
+    if not os.path.exists(binary):
+        pytest.skip("gitleaks binary is unavailable in this environment")
+
+    tree = tmp_path / "plain"
+    tree.mkdir()
+    raw_pat = "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5"  # 36 символов после префикса
+    raw_aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    (tree / "settings.py").write_text(
+        f'GITHUB_TOKEN = "{raw_pat}"\n'
+        'AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"\n'
+        f'aws_secret_access_key = "{raw_aws_secret}"\n',
+        encoding="utf-8",
+    )
+
+    res = gitleaks.execute([str(tree)])
+
+    assert res["status"] == "success", res.get("error")
+    # `detect` в 8.30.1 скрыт из `-h`, а на не-git цели даёт «0 commits scanned /
+    # no leaks found» при rc=0 — ложный негатив; не-git цель обязана идти через `dir`.
+    assert res["scan_mode"] == "dir"
+    assert res["leaks_found"] is True
+    assert res["findings_count"] >= 1
+    assert res["returncode"] in (0, 1)
+
+    dumped = json.dumps(res)
+    for raw in (raw_pat, raw_aws_secret, "AKIAIOSFODNN7EXAMPLE"):
+        assert raw not in dumped
+    for finding in res["findings"]:
+        assert "Secret" not in finding
+        assert finding.get("Match") in (None, "", "REDACTED")
+
+
+def test_batch4_policy_requires_vpn_for_every_network_tool():
+    """SC-11: vpn_required false остаётся только у локальных инструментов."""
+    policy = yaml.safe_load((REPO_ROOT / "configs" / "policy.yaml").read_text(encoding="utf-8"))
+    tools = policy["tools"]
+    assert tools
+
+    for name, cfg in tools.items():
+        if name in LOCAL_ONLY_TOOLS:
+            assert cfg.get("vpn_required") is False, f"{name}: vpn_required must be false"
+        else:
+            assert cfg.get("vpn_required") is True, f"{name}: vpn_required must be true"
+
+    # Новый инструмент с vpn_required: false появляется только осознанно.
+    actual_local = {n for n, c in tools.items() if c.get("vpn_required") is False}
+    assert actual_local == LOCAL_ONLY_TOOLS
+
+
+def test_batch4_compose_binds_api_to_loopback_and_keeps_vpn_gates():
+    """SC-12 / SC-10 / SC-16: контракт deploy-конфигурации scanner."""
+    manifest = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    service = manifest["services"]["scanner"]
+    env = service["environment"]
+
+    # REST API доступен только изнутри контейнера (MCP :8081 — наружу).
+    assert env["SCANNER_API_HOST"] == "127.0.0.1"
+    assert env["SCANNER_API_URL"] == "http://127.0.0.1:8080"
+    assert service["ports"] == []
+
+    # SC-16: байпасы VPN-гарда существуют только для тестов — в deploy-контуре
+    # они запрещены (иначе падение туннеля остаётся незамеченным).
+    for bypass in ("SKIP_VPN_ROUTE_CHECK", "SKIP_VPN_TOKEN_CHECK"):
+        assert bypass not in env, f"{bypass} must never be set in docker-compose.yml"
+
+    # SC-10: fail-closed на уровне compose.
+    assert "VPN_API_TOKEN" in env
+    assert ":?" in env["VPN_API_TOKEN"]
+
+    assert "no-new-privileges:true" in service["security_opt"]
+
+
+def test_batch4_httpx_restores_sni_and_reports_probe_errors():
+    """SC-07 / SC-20: SNI только для https-имени, пустой вывод с ошибкой != «пусто»."""
+    with patch("tools.httpx.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert httpx.validate(["https://example.com/"])[4] == "example.com"
+        assert httpx.validate(["http://example.com/"])[4] is None
+        assert httpx.validate(["https://93.184.216.34/"])[4] is None
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        proc = MagicMock()
+        proc.stdout = json.dumps({"error": "tls handshake failure: no certificate"})
+        proc.stderr = ""
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.httpx.run", side_effect=fake_run):
+        res = httpx.execute(
+            ("https://example.com", "https://93.184.216.34/", None, ["Host: example.com"], "example.com")
+        )
+        cmd = captured["cmd"]
+        assert cmd[cmd.index("-sni") + 1] == "example.com"
+        assert res["status"] == "error"
+        assert res["probes"] == []
+        assert res["errors"] and "tls handshake failure" in res["errors"][0]
+        assert "tls handshake failure" in res["error"]
+
+    # Легитимно пустой результат (зонд жив, просто без ответа) ошибкой не считается.
+    def fake_run_empty(cmd, **kwargs):
+        captured["empty_cmd"] = cmd
+        proc = MagicMock()
+        proc.stdout = ""
+        proc.stderr = ""
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.httpx.run", side_effect=fake_run_empty):
+        ok = httpx.execute(("https://example.com", "https://93.184.216.34/", None, [], None))
+        assert ok["status"] == "success"
+        assert ok["probes"] == []
+        assert "-sni" not in captured["empty_cmd"]
+
+
+def test_batch4_ffuf_adds_sni_only_when_fuzz_absent_from_hostname():
+    """SC-07 analogue: ffuf отказывается принимать -sni с ключевым словом FUZZ в хосте."""
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")):
+        assert ffuf.validate(["https://example.com/FUZZ"])[4] == "example.com"
+        assert ffuf.validate(["https://FUZZ.example.com/keys"])[4] is None
+
+    assert ffuf._sni_host("https://example.com/dir/FUZZ") == "example.com"
+    assert ffuf._sni_host("https://FUZZ.example.com/x") is None
+    assert ffuf._sni_host("https://fuzz.example.com/x") is None
+    assert ffuf._sni_host("http://example.com/FUZZ") is None
+    assert ffuf._sni_host("https://93.184.216.34/FUZZ") is None
+
+    # Воркер подставляет -sni только для непустого sni_host.
+    assert 'if sni_host:' in ffuf.WORKER_TEMPLATE
+    assert '"-sni", sni_host' in ffuf.WORKER_TEMPLATE
+
+
+def test_batch4_jobs_retention_keeps_active_jobs_with_old_mtime(tmp_path: Path, monkeypatch):
+    """SC-23: свип retention не трогает queued/starting/running даже при старом mtime."""
+    monkeypatch.setattr("api.jobs.BASE_DIR", tmp_path)
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    old_ts = time.time() - 9000  # глубже окна retention 3600 с
+
+    def write_job(name: str, status: str, terminal: bool) -> None:
+        job_file = jobs_dir / f"{name}.json"
+        job_file.write_text(
+            json.dumps(
+                {
+                    "job_id": name,
+                    "tool": "nmap",
+                    "status": status,
+                    "start_time": old_ts,
+                    "end_time": old_ts if terminal else None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_file = jobs_dir / f"{name}.out"
+        out_file.write_text("[]", encoding="utf-8")
+        for path in (job_file, out_file):
+            os.utime(path, (old_ts, old_ts))
+
+    for status in ("queued", "starting", "running"):
+        write_job(f"act-{status}", status, terminal=False)
+    for status in ("finished", "error", "partial"):
+        write_job(f"done-{status}", status, terminal=True)
+
+    jm = JobManager(retention_seconds=3600)
+    jm._stop_retention.set()
+    dropped = jm._sweep_finished_jobs()
+
+    assert dropped >= 3
+    for status in ("queued", "starting", "running"):
+        assert (jobs_dir / f"act-{status}.json").exists(), f"{status} job must survive"
+        assert (jobs_dir / f"act-{status}.out").exists(), f"{status} output must survive"
+    for status in ("finished", "error", "partial"):
+        assert not (jobs_dir / f"done-{status}.json").exists()
+        assert not (jobs_dir / f"done-{status}.out").exists()
+
+
+def test_batch4_quota_key_matches_real_breach_backend():
+    """Квота названа по фактическому бэкенду: XposedOrNot, а не HaveIBeenPwned."""
+    assert "xposedornot" in quotas_mod.SERVICE_CONFIGS
+    assert "hibp" not in quotas_mod.SERVICE_CONFIGS
+    assert email_breach_check.QUOTA_SERVICE == "xposedornot"
+
+
+def test_batch4_browser_keeps_diagnostics_on_waf_and_error_pages():
+    """Batch 4: при 4xx/5xx и антибот-страницах http_status/title/фрагмент HTML сохраняются."""
+    captured: dict = {}
+
+    def fake_urlopen_for(code: str, body: bytes):
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                return body
+
+        def fake_urlopen(req, timeout=None):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            captured["launch"] = json.loads(query["launch"][0])
+            resp = FakeResp()
+            resp.headers = {"X-Response-Code": code}  # type: ignore[attr-defined]
+            return resp
+
+        return fake_urlopen
+
+    cases = [
+        (
+            "403",
+            "blocked",
+            b"<html><head><title>Attention Required! | Cloudflare</title></head>"
+            b"<body><p>Cloudflare Ray ID: 8f0a1b2c3d4e5f60</p></body></html>",
+        ),
+        (
+            "500",
+            "error",
+            b"<html><head><title>500 Internal Server Error</title></head>"
+            b"<body><pre>upstream crashed</pre></body></html>",
+        ),
+    ]
+
+    for code, expected_status, body in cases:
+        with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
+                patch("urllib.request.urlopen", side_effect=fake_urlopen_for(code, body)):
+            res = browser.execute(["https://example.com/protected"])
+
+        assert res["status"] == expected_status
+        assert res["http_status"] == int(code)
+        assert res["title"]
+        assert "html_preview" in res
+        assert res["html_preview_truncated"] is False
+        assert res["html_length"] == len(body)
+        assert body.decode("utf-8")[:40] in res["html_preview"]
+        # Batch 4: более строгая WebRTC-политика передаётся как есть.
+        assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in captured["launch"]["args"]
+
+    # Успешная страница остаётся компактной: html_preview не добавляется.
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
+            patch(
+                "urllib.request.urlopen",
+                side_effect=fake_urlopen_for(
+                    "200", b"<html><title>Example Domain</title><body>ok</body></html>"
+                ),
+            ):
+        ok = browser.execute(["https://example.com/"])
+
+    assert ok["status"] == "success"
+    assert "html_preview" not in ok
+    assert ok["http_status"] == 200

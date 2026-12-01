@@ -29,14 +29,15 @@
 │       ├── logs/         # Журналы аудита (audit.jsonl с авторотацией)
 │       ├── repos/        # Разрешённая директория репозиториев для gitleaks
 │       └── quotas.json   # Счётчики суточных и месячных лимитов внешних API
-├── docker-compose.yml    # Конфигурация сервисов, сетей, cap_add и 6 переменных API-ключей
+├── docker-compose.yml    # Сервисы, внешние сети (`external: true`), cap_add, security_opt, VPN_API_TOKEN + 6 API-ключей
 ├── Dockerfile            # Инструкция сборки контейнера (Ubuntu 24.04 + /opt/venv + бинарники + seclists)
+├── .env.example          # Шаблон секретов: VPN_API_TOKEN (обязателен), 6 API-ключей, закомментированные байпасы
 ├── start-scanner.sh      # Инициализация маршрутизации, DNS, /etc/hosts и запуск сервисов
 ├── scanner_mcp/          # Реализация сервера Model Context Protocol
 │   ├── __init__.py
 │   └── server.py         # FastMCP сервер (streamable-http, порт 8081, 70 @mcp.tool())
 ├── tests/                # Регрессионный набор тестов безопасности
-│   └── test_security_gates.py  # 51 тест (pytest 9.2.0 в /opt/venv)
+│   └── test_security_gates.py  # 63 теста (pytest 9.2.0 в /opt/venv)
 ├── tools/                # Аналитические модули, обёртки утилит и EASM-инструменты
 └── wrappers/             # Слой безопасности, политик, квот, блокировок, подтверждений и SQLite
 ```
@@ -47,13 +48,16 @@
 
 ### 2.1. Уровень сетевой изоляции и инициализации (`start-scanner.sh`, `Dockerfile`)
 * **Сетевой шлюз:** Контейнер работает с минимально необходимыми привилегиями (`NET_ADMIN`, `NET_RAW` и сбросом прав), `no-new-privileges:true`, `tmpfs` для `/tmp` и без публикации портов наружу (`ports: []`). Стартовый скрипт вычисляет интерфейс подсети `vpn-internal` (`172.30.0.0/24`), перенаправляет маршрут по умолчанию на `172.30.0.2`, фиксирует `/etc/resolv.conf` на VPN-шлюз и прописывает `/etc/hosts` для `searxng` и `browser`.
-* **Fail-closed защита маршрута:** Перед запуском инструментов `wrappers/executor.py` сверяет таблицу `/proc/net/route` с ожидаемым шлюзом `EXPECTED_VPN_GATEWAY` (`172.30.0.2`).
+* **Внешние сети и порядок запуска:** `scanner` состоит в `vpn-gate_vpn-internal` (`172.30.0.0/24`, IP `.3`) и `hermes-scanner` (`172.18.0.0/16`, алиас `scanner-api`); обе объявлены `external: true` и создаются `bootstrap-networks.sh` (идемпотентен, режимы `--check` / `--recreate`, вывод `PLAN` / `APPLIED` / `VERIFY`). Полная конфигурация сетей контура: `vpn-gate_vpn-internal` (`172.30.0.0/24`, `internal`), `vpn-gate_vpn-egress` (`172.31.0.0/24`), `hermes-scanner` (`172.18.0.0/16`, `internal`), `hermes_default` (`172.19.0.0/16`). Порядок запуска: `bootstrap-networks.sh` → `vpn-gateway` → `scanner` → `searxng` → `browser`.
+* **Публикуемые порты:** наружу опубликован только MCP (`0.0.0.0:8081`); внутренний REST API привязан к `127.0.0.1:8080` (`SCANNER_API_HOST`), чтобы `/execute` и `/jobs` были недоступны ни с хоста, ни из соседних контейнеров. Хостовый проброс `127.0.0.1:18080:8080` закомментирован в `docker-compose.yml` — только для локальной отладки.
+* **Fail-closed защита маршрута:** Перед запуском инструментов `wrappers/executor.py` сверяет таблицу `/proc/net/route` с ожидаемым шлюзом `EXPECTED_VPN_GATEWAY` (`172.30.0.2`); управление шлюзом требует `VPN_API_TOKEN` (в compose — `:?`, т.е. старт без него невозможен), адрес API шлюза задаёт `VPN_GATEWAY_IP`.
+* **Тестовые байпасы (не для прод-контуре):** `SKIP_VPN_ROUTE_CHECK` (`wrappers/executor.py`) и `SKIP_VPN_TOKEN_CHECK` (`tools/vpn_ctl.py`) используются исключительно регрессионными тестами. В `docker-compose.yml` и `scanner/.env` их быть не должно — иначе падение туннеля или отсутствие токена остаются незамеченными.
 * **Сброс привилегий:** После настройки сети сервисы запускаются через `gosu` под непривилегированным пользователем `scanner` (`UID 1000`).
 
 ### 2.2. Уровень интеграции и API (`scanner_mcp/`, `api/`)
 * **`scanner_mcp/server.py`:** FastMCP-сервер (`streamable-http`, `stateless_http=True`, порт `8081`). Экспортирует **70 типизированных `@mcp.tool()`** с пробросом `timeout` в полезной нагрузке к REST API (`SCANNER_API_TIMEOUT=40` по умолчанию для HTTP-клиента). Поскольку обработчики MCP объявлены как синхронные `def`, активный foreground-вызов (например, `theharvester`) сериализует все параллельные MCP-запросы на время своего выполнения.
-* **`api/server.py`:** Локальный REST API (`ScannerAPI/2.0`, stdlib `ThreadingHTTPServer`, порт `8080`, `MAX_BODY_SIZE=64 KB`, `MAX_ARGS=64`). Обрабатывает синхронные вызовы (`POST /execute`), постановку задач в очередь (`POST /jobs`), состояние здоровья (`GET /health`) и унифицированный опрос статуса (`GET /jobs/<uuid>`), поддерживая как задачи в памяти `JobManager`, так и detached-воркеры в `/opt/data/scanner/jobs/<uuid>.json`.
-* **`api/jobs.py`:** Потокобезопасный менеджер очереди (`MAX_QUEUE_SIZE=8`) с маскированием паролей `usql` при сериализации и фоновой очисткой завершённых джоб, orphan-артефактов и `.tmp`-файлов (`JOB_RETENTION_SECONDS=3600`, интервал `300s`).
+* **`api/server.py`:** Локальный REST API (`ScannerAPI/2.0`, stdlib `ThreadingHTTPServer`, `SCANNER_API_HOST=127.0.0.1`, порт `8080`, `MAX_BODY_SIZE=64 KB`, `MAX_ARGS=64`). Обрабатывает синхронные вызовы (`POST /execute`), постановку задач в очередь (`POST /jobs`), состояние здоровья (`GET /health`) и унифицированный опрос статуса (`GET /jobs/<uuid>`), поддерживая как задачи в памяти `JobManager`, так и detached-воркеры в `/opt/data/scanner/jobs/<uuid>.json`.
+* **`api/jobs.py`:** Потокобезопасный менеджер очереди (`MAX_QUEUE_SIZE=8`) с маскированием паролей `usql` при сериализации и фоновой очисткой завершённых джоб, orphan-артефактов и `.tmp`-файлов (`JOB_RETENTION_SECONDS=3600`, интервал `300s`). Свип retention удаляет только терминальные статусы (`finished`/`error`/`partial`): записи `queued`/`starting`/`running` сохраняются даже при mtime старше окна — иначе живой джоб теряется вместе с `.out`-артефактом.
 
 ### 2.3. Уровень защиты, политик, слотов и квотирования (`wrappers/`)
 * **`wrappers/validation.py`:** Единый слой валидации целей и путей:
@@ -64,7 +68,7 @@
     * `exiftool`: `/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools`;
     * `gitleaks`: `/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner`.
 * **`wrappers/policy.py`:** Чтение `configs/policy.yaml` (`enabled`, `timeout`, `max_timeout`, `max_output`, `cache_ttl`).
-* **`wrappers/quotas.py`:** Атомарный учёт 6 квотируемых провайдеров (`VIRUSTOTAL_API_KEY`, `CENSYS_API_TOKEN`, `ABUSEIPDB_API_KEY`, `OTX_API_KEY`, `URLSCAN_API_KEY`, `ABUSE_CH_API_KEY`), соблюдение `min_interval` вне файловой блокировки, автоматический возврат квоты (`refund`) при таймауте/ошибке апстрима и автосброс дневных лимитов по UTC.
+* **`wrappers/quotas.py`:** Атомарный учёт 8 квотируемых сервисов (`censys`, `virustotal`, `abuseipdb`, `urlscan`, `otx`, `circl`, `abuse_ch`, `xposedornot`) и 6 API-ключей (`VIRUSTOTAL_API_KEY`, `CENSYS_API_TOKEN`, `ABUSEIPDB_API_KEY`, `OTX_API_KEY`, `URLSCAN_API_KEY`, `ABUSE_CH_API_KEY`); имя ключа обязано отражать фактический бэкенд (`email_breach_check` ходит в XposedOrNot, поэтому ключ — `xposedornot`, а не `hibp`). Соблюдение `min_interval` вне файловой блокировки, автоматический возврат квоты (`refund`) при таймауте/ошибке апстрима и автосброс дневных лимитов по UTC.
 * **`wrappers/limits.py` и `wrappers/executor.py`:**
   * Глобальный неблокирующий слот `locks/execution.lock` (`MAX_CONCURRENT_PROCESSES=1`, `fcntl.flock(LOCK_EX | LOCK_NB)`) с динамическим TTL stale-break (`effective_timeout + 15s`).
   * **`NO_SLOT_TOOLS` (21 запись в коде = 20 MCP-инструментов + внутренний модуль `vpn_ctl`):** 7 поллеров `*_status` (`nmap_status`, `naabu_status`, `subfinder_status`, `nuclei_status`, `testssl_status`, `ffuf_status`, `gobuster_status`), `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `enrich_ip`, `enrich_domain`, `enrich_cve`, `cve_enrich`, `bulk_ip`, `bulk_dns`, `api_limits`, `speedtest`, `web_search` и внутренний модуль `vpn_ctl`.
@@ -136,12 +140,13 @@
 ## 4. Тестирование и диагностика
 
 ```bash
-# Полный регрессионный прогон 51 теста безопасности внутри контейнера
+# Полный регрессионный прогон 63 тестов безопасности внутри контейнера
 docker exec scanner /opt/venv/bin/python3 -m pytest /opt/scanner/tests/test_security_gates.py -v
 
-# Проверка здоровья внутреннего REST API
-docker exec scanner curl -s [http://127.0.0.1:8080/health](http://127.0.0.1:8080/health)
+# Проверка здоровья внутреннего REST API (доступен только изнутри контейнера)
+docker exec scanner curl -s http://127.0.0.1:8080/health
 
 # Пересборка и перезапуск контейнера после правок
-cd /home/hermes07/hermes-infra/scanner && docker compose up -d --build
+# важно: образ собирается через compose (имя scanner-scanner:latest), не `docker build -t scanner:latest`
+cd scanner && docker compose up -d --build
 ```

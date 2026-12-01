@@ -20,8 +20,10 @@
 | `httpx` | ❌ нет в venv searxng |
 | Прочее в `.venv/bin` | `flask`, `granian`, `curl-cffi`, `cffi-gen-src` |
 
-🔴 **`UWSGI_WORKERS=4` / `UWSGI_THREADS=4` в `searxng/docker-compose.yml` — мёртвые переменные**:
-образ запускает granian, uwsgi не читает. Реальные переменные — `GRANIAN_*`.
+✅ **Исправлено (Batch 3B, SX-02):** `UWSGI_WORKERS=4` / `UWSGI_THREADS=4` из `searxng/docker-compose.yml` удалены —
+образ запускает granian, uwsgi в нём отсутствует, переменные были мёртвыми. Реальные имена:
+`GRANIAN_WORKERS=4`, `GRANIAN_THREADS=4` (проверено: `which granian` → `/usr/local/searxng/.venv/bin/granian`,
+uwsgi в образе нет).
 
 ## 2. Entrypoint / конфигурация образа
 
@@ -57,15 +59,25 @@ exec /usr/local/searxng/.venv/bin/granian searx.webapp:app
 | volume | `./searxng:/etc/searxng:rw` |
 
 Наш `searxng/searxng/settings.yml`: `bind_address: "0.0.0.0"`, `port: 8080`,
-`base_url: http://searxng:8080/`, `limiter: false`, `formats: [html, json]`,
+`limiter: false`, `formats: [html, json]`,
 `search.safe_search: 0`, `search.default_lang: "ru"`,
 `outgoing.useragent` (Chrome 131 desktop), `request_timeout: 10.0`, `max_request_timeout: 15.0`,
 `pool_connections: 50`.
 
-## 4. Инструменты внутри образа
+## 4. Что изменилось после фиксов (Batch 3B, пересборка 2026-12-01)
+
+| Пункт | Было | Стало (проверено) |
+| --- | --- | --- |
+| `secret_key` в нашем `settings.yml` | захардкожен `ultrasecretkey-CHANGE-ME-IN-PRODUCTION` | ключа в файле нет; значение приходит только из `SEARXNG_SECRET` (в `searxng/.env`, mode `0600`); compose падает без него |
+| `base_url` | `http://searxng:8080/` в `settings.yml` | удалён из файла — рантайм подставляет из `SEARXNG_BASE_URL` |
+| `limiter` | `false` без пояснения | осталось `false` осознанно: контейнер не публикует порт наружу, вход только из `vpn-gate_vpn-internal` / `hermes-scanner`; публичного инстанса нет |
+| workers/threads | `UWSGI_*` (мёртвые) | `GRANIAN_WORKERS=4`, `GRANIAN_THREADS=4` |
+| публичный хост | — | `SEARXNG_PUBLIC_INSTANCE` обязателен (compose требует) |
+
+## 5. Инструменты внутри образа
 
 `ip` (iproute2) — есть; `wget` — есть; `curl` — есть. Отладочных сетевых утилит (`dig`, `nc`, `nmap`) нет.
 
-## 5. См. также
+## 6. См. также
 
 `docs_kb/searxng/api.md` — проверенное поведение HTTP API (JSON, коды ошибок, параметры).

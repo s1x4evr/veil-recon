@@ -2,7 +2,7 @@
 
 Компактные справки, собранные **из рантайма**, а не из документации: `docker compose build`,
 `docker run --rm --entrypoint /bin/sh <image> -c '… --help'`, живые HTTP-запросы к контейнерам.
-Дата снятия фактов: **2026-11-30**.
+Дата снятия фактов: **2026-11-30**; обновлено после фиксов Batch 1–4 (пересборка **2026-12-01**).
 
 Назначение — опора для ревью кода и разработки: точные флаги, дефолты, коды ошибок, что реально
 работает (или не работает) в образах этого проекта.
@@ -26,13 +26,13 @@
 | `scanner/dnsx.md` | v1.3.1 — флаги, A/AAAA/MX и т.д. |
 | `scanner/naabu.md` | v2.7.0 — флаги; `-s c` по умолчанию, SYN работает под `CAP_NET_RAW` |
 | `scanner/katana.md` | v1.8.0 — флаги; headless только через внешний CDP |
-| `scanner/nmap.md` | 7.94SVN — флаги + таблица привилегий (`-sS` требует `--privileged`) |
+| `scanner/nmap.md` | 7.94SVN — флаги + таблица привилегий (`-sS` требует `--privileged`); `vulscan` в образе нет, `vulners.nse` есть |
 | `scanner/gobuster.md` | 3.8.2 — подкоманды и флаги `dir` |
 | `scanner/ffuf.md` | 2.3.0 — флаги, matchers/filters, `-noninteractive` |
-| `scanner/nuclei.md` | v3.11.1 — флаги; 🔴 шаблоны в образе отсутствуют |
-| `scanner/gitleaks.md` | 8.30.1 — `dir`/`git`/`detect`, риски `--follow-symlinks`, `--redact` |
+| `scanner/nuclei.md` | v3.11.1 — флаги; шаблоны v10.4.7 в образе (`/opt/tools/nuclei-templates`, 13510 .yaml) |
+| `scanner/gitleaks.md` | 8.30.1 — `dir`/`git`/`detect`; `detect` на не-git цели даёт ложный негатив; риски `--follow-symlinks`, `--redact` |
 | `scanner/exiftool.md` | 12.76 — флаги и фактический JSON |
-| `scanner/testssl.md` | 🔴 сломан в образе: нет `hexdump`, exit **244** |
+| `scanner/testssl.md` | 3.3dev, пин `TESTSSL_REF`; работает (`bsdextrautils`/`hexdump`); ниже — разбор исходного отказа (exit 244) |
 | `scanner/theharvester.md` | 4.11.1 — флаги, 50+ источников |
 | `scanner/wafw00f.md` | 2.4.2 — флаги, позиционные URL |
 | `scanner/usql.md` | 0.21.6 — флаги, `-w` против зависания на пароле |
@@ -58,15 +58,15 @@
 
 | Файл | Содержание |
 | --- | --- |
-| `browser/runtime.md` | Node 26.13.1, browserless 2.64.4, Chromium 159.0.8154.6, entrypoint, 🔴 мёртвые env |
-| `browser/api.md` | Все HTTP/WS-маршруты + проверенные коды (400/401/500) |
+| `browser/runtime.md` | Node 26.13.1, browserless 2.64.4, Chromium 159.0.8154.6, entrypoint, env-контракт v2 (`CONCURRENT`/`QUEUED`/`TIMEOUT`) |
+| `browser/api.md` | Все HTTP/WS-маршруты + коды (400/401/500); контракт `POST /content` и заголовок `X-Response-Code` |
 
 ## hermes (образ `nousresearch/hermes-agent:latest`)
 
 | Файл | Содержание |
 | --- | --- |
-| `hermes/runtime.md` | v0.23.5, Node 26.12.1, Python 3.14.9, список тулзов (чего нет), CLI-команды, 🔴 `Data/` vs `./data` |
-| `hermes/config.md` | Разбор `Data/config.yaml`: модель/routing, terminal, MCP `scanner`, 18 auxiliary-слотов, guardrails |
+| `hermes/runtime.md` | v0.23.5, Node 26.12.1, Python 3.14.9, список тулзов (чего нет), CLI-команды, compose-профиль (caps/лимиты/healthcheck/`osint-uploads`) |
+| `hermes/config.md` | Разбор `data/config.yaml`: модель/routing, terminal, MCP `scanner`, 18 auxiliary-слотов, guardrails |
 
 ## Ключевые «грабли» (быстрый список)
 
@@ -74,8 +74,8 @@
 | --- | --- |
 | `nmap -sS` под uid=1001 требует `--privileged` | `scanner/nmap.md` |
 | `naabu` по умолчанию `-s c` (CONNECT), не SYN | `scanner/naabu.md` |
-| `testssl.sh` падает с exit 244 (нет `hexdump`) | `scanner/testssl.md` |
-| `nuclei` без шаблонов в образе | `scanner/nuclei.md` |
+| `testssl.sh` падал с exit 244 (нет `hexdump`) — исправлено в Batch 3A | `scanner/testssl.md` |
+| `nuclei` без шаблонов в образе — исправлено в Batch 3A | `scanner/nuclei.md` |
 | `nuclei -project-path` по умолчанию `/tmp` (запрещён политиками) | `scanner/nuclei.md` |
 | `gitleaks --follow-symlinks` ломает allowlist | `scanner/gitleaks.md` |
 | `gitleaks` пишет сырые секреты в отчёт без `--redact` | `scanner/gitleaks.md` |
@@ -85,7 +85,8 @@
 | `pydantic` v1 в `vpn-gateway` vs v2 в `scanner`/`searxng` | `vpn-gateway/runtime.md` |
 | browserless: ошибка цели → HTTP **500**, не 502/504 | `browser/api.md` |
 | SearXNG: `format=csv` → 403, пустой `q` → 400 | `searxng/api.md` |
-| `MAX_QUEUE_LENGTH` / `UWSGI_*` — мёртвые env | `reports/BUILD_ISSUES.md` |
+| `gitleaks detect` на не-git цели → «no leaks found» при rc=0 (ложный негатив) | `scanner/gitleaks.md` |
+| `MAX_QUEUE_LENGTH` / `UWSGI_*` — мёртвые env (исправлено в Batch 3B) | `browser/runtime.md`, `searxng/runtime.md` |
 
 ## Покрытие и пробелы
 
@@ -94,9 +95,11 @@
 
 Не покрыто (осознанно/пока недоступно):
 
-- `docs_kb/hermes/skills.md` — разбор контура `Data/skills/infrastructure/` и `ORCHESTRATION-MAP.md`
+- `docs_kb/hermes/skills.md` — разбор контура `data/skills/infrastructure/` и `ORCHESTRATION-MAP.md`
   (это промпт-контур, а не CLI-факты).
 - Внутренности `scanner_mcp/server.py` (70 инструментов) — справочник по MCP-контрактам живёт в
   `data/skills/infrastructure/network-surface-recon/references/scanner-tool-catalog.md`.
 - Флаги `dnsmasq`/`amneziawg-go` в части конфигурационных файлов AmneziaWG (приватные ключи не читаются).
-- `nuclei` шаблоны и `testssl` починка — требуют правки `Dockerfile` (код не менялся).
+
+✅ Закрыто пересборкой 2026-12-01: `nuclei`-шаблоны и `testssl` (`bsdextrautils` + пин `TESTSSL_REF`)
+больше не требуют правки `Dockerfile` — изменения в образе, факты обновлены в `scanner/*.md`.

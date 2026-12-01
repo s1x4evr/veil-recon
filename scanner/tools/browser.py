@@ -19,6 +19,10 @@ from wrappers.validation import (
 
 DEFAULT_TIMEOUT = 15
 MAX_BROWSER_HTML_BYTES = 2 * 1024 * 1024  # 2 MB
+# Batch 4: при 4xx/5xx и антибот-страницах сохраняем фрагмент сырого HTML — иначе
+# диагностика Cloudflare/WAF-блокировок теряется (текстовая выжимка не содержит
+# `cf-ray`, `data-captcha`, классов WAF).
+MAX_ERROR_HTML_CHARS = 4000
 BROWSER_API_URL = os.environ.get("BROWSER_API_URL", "http://browser:3000")
 
 # Сколько адресов отдаём Chromium в host-resolver-rules (ограничение длины query).
@@ -26,7 +30,9 @@ MAX_PINNED_IPS = 8
 
 # BR-01/BR-02: аргументы Chromium передаёт scanner — browserless сам их не подставляет.
 # SC-13: к списку добавлены защиты от утечки реального IP мимо HTTP-запроса:
-#  --force-webrtc-ip-handling-policy: WebRTC ICE не отдаёт host-адреса хоста;
+#  --force-webrtc-ip-handling-policy=disable_non_proxied_udp: WebRTC ICE не получает
+#    host-адреса хоста и не открывает UDP мимо прокси/маршрута (более строгая политика,
+#    чем default_public_interface_only, которая всё ещё разрешает local/privet-кандидаты);
 #  --disable-features=AsyncDns: Chromium не резолвит цель в обход --host-resolver-rules
 #    (AsyncDNS ходит напрямую в системный DNS, а не через dnsmasq с stop-dns-rebind).
 CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
@@ -34,7 +40,7 @@ CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
     "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
-    "--force-webrtc-ip-handling-policy=default_public_interface_only",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-features=AsyncDns",
 )
 
@@ -243,6 +249,12 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "text_content": text_preview,
                 "html_length": len(html),
             }
+            # Batch 4: страницы блокировок (403 WAF/Cloudflare, 404, 500) остаются
+            # диагностируемыми: `http_status`, `title` и фрагмент сырого HTML
+            # не вырезаются вместе со статусом `error`/`blocked`.
+            if overall != "success":
+                result["html_preview"] = html[:MAX_ERROR_HTML_CHARS]
+                result["html_preview_truncated"] = len(html) > MAX_ERROR_HTML_CHARS
             if overall == "error":
                 result["error"] = f"Target responded HTTP {target_status}"
             return result
