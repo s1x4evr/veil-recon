@@ -42,8 +42,12 @@ NETWORKS=(
 #   ! -d SUBNET -i BR -j DROP   (исходящие к роутеру)
 #   ! -s SUBNET -o BR -j DROP   (возвратные от роутера)
 # Без исключений в DOCKER-USER схема scanner/searxng/browser -> vpn-gateway -> wg0
-# не работает: кадры не доходят до veth шлюза. Правила идемпотентны; имена br-*
-# пересчитываются от ID сети, устаревшие (после --recreate) вычищаются.
+# не работает: кадры не доходят до veth шлюза. Исключения ЗАПЕРЕНЫ на внутримостовую
+# коммутацию (-i BR -o BR): они не должны принимать трафик с моста на другие
+# интерфейсы хоста, иначе обходятся DOCKER-ISOLATION и vpn-gateway (прямой доступ
+# клиентов в vpn-gate_vpn-egress / hermes_default). Правила идемпотентны; имена br-*
+# пересчитываются от ID сети, устаревшие (после --recreate) вычищаются; прежняя
+# широкая пара (без -o BR / с --ctstate) удаляется явно.
 ROUTED_INTERNALS=("vpn-gate_vpn-internal")
 
 # name|mount|mode
@@ -187,6 +191,23 @@ prune_stale_docker_user() {
     done < <("${IPT[@]}" -S DOCKER-USER 2>/dev/null)
 }
 
+# Прежняя (e546a96) пара правил была слишком широкой: без -o BR она принимала
+# трафик с внутреннего моста на ЛЮБЫЕ интерфейсы хоста (в т.ч. на мосты
+# vpn-gate_vpn-egress и hermes_default в обход DOCKER-ISOLATION) и любой
+# established-трафик на внутренний мост. Удаляем её явно перед установкой новой.
+remove_legacy_docker_user() {
+    local subnet="$1" br="$2"
+    "${IPT[@]}" -C DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT 2>/dev/null && {
+        "${IPT[@]}" -D DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT &&
+            log "DOCKER-USER: удалено legacy-правило egress ($br ! -d $subnet, без -o $br)"
+    }
+    "${IPT[@]}" -C DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null && {
+        "${IPT[@]}" -D DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT &&
+            log "DOCKER-USER: удалено legacy-правило return ($br established, без -i $br)"
+    }
+    return 0
+}
+
 ensure_docker_user() {
     local name="$1"
     local subnet br
@@ -198,27 +219,32 @@ ensure_docker_user() {
         return 0
     fi
 
+    if [ "$MODE" != "check" ]; then
+        remove_legacy_docker_user "$subnet" "$br"
+    fi
+
+    # Обе пары строго внутримостовые: -i BR -o BR.
     local rc=0
-    if ! "${IPT[@]}" -C DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT 2>/dev/null; then
+    if ! "${IPT[@]}" -C DOCKER-USER -i "$br" -o "$br" -s "$subnet" '!' -d "$subnet" -j ACCEPT 2>/dev/null; then
         if [ "$MODE" = "check" ]; then
-            warn "DOCKER-USER: нет правила egress ($br ! -d $subnet) — egress через vpn-gateway будет резаться"
+            warn "DOCKER-USER: нет правила egress ($br -i/-o $br, $subnet -> вне подсети) — egress через vpn-gateway будет резаться"
             rc=1
         else
-            "${IPT[@]}" -A DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT
-            log "DOCKER-USER: добавлено правило egress ($br ! -d $subnet)"
+            "${IPT[@]}" -A DOCKER-USER -i "$br" -o "$br" -s "$subnet" '!' -d "$subnet" -j ACCEPT
+            log "DOCKER-USER: добавлено правило egress ($br -> $br, src $subnet)"
         fi
     fi
-    if ! "${IPT[@]}" -C DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+    if ! "${IPT[@]}" -C DOCKER-USER -i "$br" -o "$br" '!' -s "$subnet" -d "$subnet" -j ACCEPT 2>/dev/null; then
         if [ "$MODE" = "check" ]; then
-            warn "DOCKER-USER: нет правила return ($br established) — ответы через vpn-gateway будут резаться"
+            warn "DOCKER-USER: нет правила return ($br -i/-o $br, извне -> $subnet) — ответы через vpn-gateway будут резаться"
             rc=1
         else
-            "${IPT[@]}" -A DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-            log "DOCKER-USER: добавлено правило return ($br established)"
+            "${IPT[@]}" -A DOCKER-USER -i "$br" -o "$br" '!' -s "$subnet" -d "$subnet" -j ACCEPT
+            log "DOCKER-USER: добавлено правило return ($br -> $br, dst $subnet)"
         fi
     fi
     if [ "$rc" -eq 0 ] && [ "$MODE" != "check" ]; then
-        log "ok: DOCKER-USER для $name ($br)"
+        log "ok: DOCKER-USER для $name ($br, intra-bridge)"
     fi
     return $rc
 }
