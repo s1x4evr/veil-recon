@@ -36,6 +36,16 @@ NETWORKS=(
     "hermes_default|172.19.0.0/16|172.19.0.1|false"
 )
 
+# Internal-сети, внутри которых живёт роутер-контейнер (vpn-gateway).
+# Для них Docker (internal=true) добавляет хостовые правила DOCKER-INTERNAL,
+# которые режут BRIDGED кадры за пределы подсети в обе стороны:
+#   ! -d SUBNET -i BR -j DROP   (исходящие к роутеру)
+#   ! -s SUBNET -o BR -j DROP   (возвратные от роутера)
+# Без исключений в DOCKER-USER схема scanner/searxng/browser -> vpn-gateway -> wg0
+# не работает: кадры не доходят до veth шлюза. Правила идемпотентны; имена br-*
+# пересчитываются от ID сети, устаревшие (после --recreate) вычищаются.
+ROUTED_INTERNALS=("vpn-gate_vpn-internal")
+
 # name|mount|mode
 VOLUMES=(
     # Общий каталог обмена Hermes <-> scanner (монтируется в /opt/data/uploads у обоих).
@@ -142,9 +152,91 @@ ensure_volume() {
     log "ok: volume $name (mode $mode)"
 }
 
+# --- DOCKER-USER: исключения для internal-сети с роутер-контейнером ---
+IPT=(iptables)
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        IPT=(sudo iptables)
+    else
+        IPT=()
+    fi
+fi
+
+bridge_of() { echo "br-$(docker network inspect -f '{{.Id}}' "$1" | cut -c1-12)"; }
+
+subnet_of() {
+    local spec
+    for spec in "${NETWORKS[@]}"; do
+        [ "${spec%%|*}" = "$1" ] && { IFS='|' read -r _ subnet _ _ <<< "$spec"; echo "$subnet"; return 0; }
+    done
+    return 1
+}
+
+prune_stale_docker_user() {
+    local line br del
+    while IFS= read -r line; do
+        br="$(grep -oE 'br-[0-9a-f]{12}' <<< "$line" | head -1 || true)"
+        [ -z "$br" ] && continue
+        ip link show "$br" >/dev/null 2>&1 && continue
+        del="${line/-A /-D }"
+        # shellcheck disable=SC2086
+        read -ra argv <<< "$del"
+        if "${IPT[@]}" "${argv[@]}" 2>/dev/null; then
+            log "DOCKER-USER: удалено устаревшее правило ($br)"
+        fi
+    done < <("${IPT[@]}" -S DOCKER-USER 2>/dev/null)
+}
+
+ensure_docker_user() {
+    local name="$1"
+    local subnet br
+    subnet="$(subnet_of "$name")" || { warn "нет спецификации подсети для $name"; return 1; }
+    br="$(bridge_of "$name")"
+
+    if [ "${#IPT[@]}" -eq 0 ]; then
+        warn "DOCKER-USER ($name): нет доступа к iptables (нужен root/sudo) — правила не проверены"
+        return 0
+    fi
+
+    local rc=0
+    if ! "${IPT[@]}" -C DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT 2>/dev/null; then
+        if [ "$MODE" = "check" ]; then
+            warn "DOCKER-USER: нет правила egress ($br ! -d $subnet) — egress через vpn-gateway будет резаться"
+            rc=1
+        else
+            "${IPT[@]}" -A DOCKER-USER -i "$br" '!' -d "$subnet" -j ACCEPT
+            log "DOCKER-USER: добавлено правило egress ($br ! -d $subnet)"
+        fi
+    fi
+    if ! "${IPT[@]}" -C DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+        if [ "$MODE" = "check" ]; then
+            warn "DOCKER-USER: нет правила return ($br established) — ответы через vpn-gateway будут резаться"
+            rc=1
+        else
+            "${IPT[@]}" -A DOCKER-USER -o "$br" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+            log "DOCKER-USER: добавлено правило return ($br established)"
+        fi
+    fi
+    if [ "$rc" -eq 0 ] && [ "$MODE" != "check" ]; then
+        log "ok: DOCKER-USER для $name ($br)"
+    fi
+    return $rc
+}
+
 rc=0
 for spec in "${NETWORKS[@]}"; do
     ensure_network "$spec" || rc=1
+done
+if [ "${#IPT[@]}" -ne 0 ] && [ "$MODE" != "check" ]; then
+    prune_stale_docker_user
+fi
+for name in "${ROUTED_INTERNALS[@]}"; do
+    if net_exists "$name"; then
+        ensure_docker_user "$name" || rc=1
+    elif [ "$MODE" = "check" ]; then
+        warn "network $name отсутствует"
+        rc=1
+    fi
 done
 for spec in "${VOLUMES[@]}"; do
     ensure_volume "$spec" || rc=1
