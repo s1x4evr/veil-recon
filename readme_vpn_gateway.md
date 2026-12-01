@@ -14,7 +14,7 @@
   * `searxng` → `172.30.0.4`
   * `browser` → `172.30.0.10`
 * **Туннельный интерфейс (`wg0`):** userspace-туннель `amneziawg-go` с `MTU=1280` и автоматическим `TCPMSS --clamp-mss-to-pmtu`.
-* **Изоляция IPv6:** отключается **блоком `sysctls:` в `docker-compose.yml`** (`net.ipv6.conf.all.disable_ipv6=1`, `net.ipv6.conf.default.disable_ipv6=1`), а не записью из `entrypoint.sh` — в непривилегированном контейнере `/proc/sys` смонтирован read-only, и `sysctl -w` внутри контейнера гарантированно падает. `entrypoint.sh` только проверяет эти значения и падает, если `net.ipv4.ip_forward` / `net.ipv4.conf.all.src_valid_mark` не равны `1`. Это исключает утечки по IPv6.
+* **IPv6:** в контейнере **включён** (`net.ipv6.conf.all.disable_ipv6=0` в блоке `sysctls:` `docker-compose.yml`) — профили AmneziaWG содержат `AllowedIPs = ::/0`, и `awg-quick` при подъёме туннеля падает на `ip -6 route add ::/0 dev wg0` с ошибкой «IPv6 is disabled on this device» (обнаружено в живую при stage-5 проверке). Защита от утечек строится не на отключении стека, а на маршрутизации: маршрут `::/0` существует только через `wg0`, а `entrypoint.sh` fail-fast проверяет, что sysctl действительно равен `0` (иначе туннель не поднимется), и что `net.ipv4.ip_forward` / `net.ipv4.conf.all.src_valid_mark` равны `1`. При падении туннеля маршрут `::/0` снимается вместе с `wg0` — IPv6-трафик наружу не уходит.
 
 ### Схема прохождения трафика
 
