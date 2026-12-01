@@ -38,7 +38,7 @@
    - `curl(url="<ioc_url>", head_only=True)`
    - `httpx(target="<ioc_host>", ports="80,443,8080,8443")`
 2. TLS-отпечаток C2 и хэш фавиконки:
-   - `jarm(host="<ioc_host>", port=443)` (сверка с `references/c2-fingerprints-and-jarm.md`; при обрыве через WARP повторить на `06_awg_swe_no_WARP.conf`)
+   - `jarm(host="<ioc_host>", port=443)` (сверка с `references/c2-fingerprints-and-jarm.md`; при обрыве через WARP повторить на `no-WARP-профиль`)
    - `favicon_hash(target="<ioc_url>")`
 3. Поиск связанных узлов по уникальным маркерам:
    - При наличии счётчиков аналитики, JARM, фавиконки или TLS-серийников: `shodan_ctl(domain="<ioc_domain>")`, `censys_view(target="<ioc_ip>")` (1 кредит) или `censys_search(query="<pivot_query>")` (1 кредит).

@@ -2,7 +2,7 @@
 
 Targeted high-value service port list for `naabu` in `QUICK`/`DEEP` recon when a fast, service-aware sweep is preferred over `standard` (Top-1000) or `full` (`1-65535`).
 
-> **Mandatory Egress Prerequisite:** Switch gateway to `06_awg_swe_no_WARP.conf` (`warp=off`) before running `naabu`, and restore `01_awg_fr.conf` immediately after completion.
+> **Mandatory Egress Prerequisite:** Switch gateway to the no-WARP profile (`warp=off`) before running `naabu`, and restore the WARP-masked baseline profile immediately after completion.
 
 ## 1. Canonical TCP Service List (64 Ports)
 `20-23,25,53,80,88,110,111,135,139,143,161,162,389,443,445,465,587,623,636,873,993,995,1433,1434,1521,1723,1883,2049,2222,2375,2376,2379,3000,3128,3306,3389,4433,4443,5000,5060,5061,5432,5672,5900,5984,5985,5986,6379,6443,8000,8080,8200,8443,8500,8888,9000,9090,9091,9100,9200,9443,10250,11211,15672,27017`

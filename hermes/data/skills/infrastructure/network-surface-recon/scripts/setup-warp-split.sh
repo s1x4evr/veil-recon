@@ -81,6 +81,10 @@ EOC
     exit 0
 fi
 
+# SC1090: $CONF_FILE — операторский конфиг, создаваемый этим же скриптом выше
+# (VPN_SUBNET / AWG_PORT / HERMES_TUNNEL_IPS). Путь константный, но shellcheck
+# не может проследить содержимое; SC2153 ниже относится к тем же переменным.
+# shellcheck source=/dev/null
 source "$CONF_FILE"
 
 # Защита от запуска с незаменённым шаблоном .0
@@ -144,6 +148,8 @@ detect_amnezia() {
         echo "[!] Ошибка: запущенный контейнер amnezia-awg* не найден."
         exit 1
     fi
+    # AWG_PORT / VPN_SUBNET приходят из $CONF_FILE (см. source выше), а не из этого файла.
+    # shellcheck disable=SC2153
     echo "[*] Целевой контейнер AmneziaWG: $AMN_CONTAINER (подсеть: $VPN_SUBNET, порт: $AWG_PORT)"
     echo "[*] Клиенты в WARP: $HERMES_TUNNEL_IPS"
 }

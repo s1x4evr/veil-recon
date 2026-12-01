@@ -3,14 +3,18 @@
 Эталонный справочник инструментов MCP-сервера `scanner` (`http://scanner:8081/mcp`), сверенный с актуальным кодом `scanner_mcp/server.py` (70 `@mcp.tool()` слотов).
 
 ## Правила вызова (Call Conventions)
-1. **Слот исполнения и параллелизм:** активные сканеры и зонды занимают глобальный однопоточный слот `locks/execution.lock`. **20 инструментов исключены из слота** (`nmap_status`, `naabu_status`, `subfinder_status`, `nuclei_status`, `testssl_status`, `ffuf_status`, `gobuster_status`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `enrich_ip`, `enrich_domain`, `enrich_cve`, `cve_enrich`, `bulk_ip`, `bulk_dns`, `api_limits`, `speedtest`, `web_search`) — их можно вызывать во время работы долгого **фонового** скана. При **foreground**-вызове сервер сериализует всех, включая этот список; `gateway_*` в список не входят и всегда ждут foreground-очередь (`ORCHESTRATION-MAP.md` §4.2). `vpn_ctl` — внутренний модуль, не MCP-инструмент.
+1. **Слот исполнения и параллелизм:** активные сканеры и зонды занимают глобальный однопоточный слот `locks/execution.lock`. **21 инструмент исключён из слота** (`wrappers/executor.py: NO_SLOT_TOOLS`): `nmap_status`, `naabu_status`, `subfinder_status`, `nuclei_status`, `testssl_status`, `ffuf_status`, `gobuster_status`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `enrich_ip`, `enrich_domain`, `enrich_cve`, `cve_enrich`, `bulk_ip`, `bulk_dns`, `api_limits`, `speedtest`, `web_search`, **`vpn_ctl`**. При **foreground**-вызове сервер сериализует всех, включая этот список.
+   - **`gateway_*` — внеслоевые.** MCP-инструменты `gateway_status`/`gateway_profiles`/`gateway_switch`/`gateway_rotate`/`gateway_check` диспетчеризуются во внутренний модуль `vpn_ctl` (`server.py: execute_tool("vpn_ctl", [...])`), а `vpn_ctl` стоит в `NO_SLOT_TOOLS`. Живая проверка: `vpn_ctl status` во время foreground-`whois` отработал за **0.03 с**. Раньше в этом каталоге и в `ORCHESTRATION-MAP.md` §4.2 утверждалось обратное (замер 5.64 с ожидания) — это устаревшее наблюдение, текущий код его не подтверждает. Тем не менее планировать переключения шлюза вне окна активного скана остаётся практикой: сам демон `vpn-gateway` во время переключения занят и отвечает с задержкой.
+   - `vpn_ctl` — внутреннее имя модуля/ключа политики, наружу оно не публикуется: в MCP есть только `gateway_*`.
 2. **Пять групп сигнатур:**
    - **Без параметров (`0` args):** `scanner_health`, `gateway_status`, `gateway_profiles`, `gateway_check`.
    - **Только именованные параметры:** `nmap`, `nmap_status`, `job_status`, `jarm`, `speedtest`, `browser_fetch`, `web_search`, `otx`, `bulk_dns`, `bulk_ip`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `gateway_switch`, `gateway_rotate`.
    - **Именованные параметры + fallback `args=[...]`:** остальные синхронные инструменты + `testssl`, `ffuf` (предпочитай именованные: `target=`, `url=`, `domain=`, `ip=`, `cve_id=`, `email=`; у `gateway_switch`/`gateway_rotate` параметра `args` нет).
    - **Гибридная диспетчеризация (`usql`):** именованный путь активен только при передаче всех 4 ключей `driver`, `host`, `port`, `user` (`password`/`database`/`query` необязательны); иначе используется `args` с разбиением `args[0]` по пробелам.
    - **Только позиционный список `args=[...]`:** `naabu`, `naabu_status`, `subfinder`, `subfinder_status`, `nuclei_audit`, `nuclei_status`, `gobuster`, `gobuster_status`, `testssl_status`, `ffuf_status`, `api_limits`.
-3. **Окно `06_awg_swe_no_WARP.conf`:** перед любым запуском `naabu`, `nmap`, `usql` или не-HTTP проверок в `service_fingerprint` / `network(action="check")` обязательно переключай шлюз с WARP на чистый L3-профиль `06_awg_swe_no_WARP.conf` (с возвратом на `01_awg_fr.conf` после завершения).
+3. **Окно чистого L3-выхода (no-WARP-профиль).** Перед любым запуском `naabu`, `nmap`, `usql` или не-HTTP проверок в `service_fingerprint` / `network(action="check")` шлюз обязан быть на профиле **без WARP-маскировки**, с возвратом на базовый профиль после завершения.
+   - **Имена профилей не хардкодить.** Набор профилей меняется операционником. Единственный источник истины — `gateway_profiles()` (имя, `active`, `status`, `exit_ip`, `location`, `last_rtt_ms`) + `gateway_status()` для активного. Профиль без WARP опознаётся по `warp=off` в `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` и по `exit_ip` вне диапазонов Cloudflare (`104.28.*`, `162.158.*`). На живой конфигурации из двух профилей это `awg_swe_no_WARP.conf` (exit `193.148.59.163`, SE), а маскирующий — `awg_swe_WARP.conf`. Снимок и правила: `references/vpn-gateway-inventory.md`.
+   - **Базовый профиль тоже читать из `gateway_profiles()`,** а не подставлять заученное имя: `VPN_DEFAULT_PROFILE` в `vpn-gateway/docker-compose.yml` может ссылаться на отсутствующий файл, и тогда `vpn_daemon.py` молча падает на `state.active_profile` либо на `profiles[0]`.
 4. **Серверный TTL-кэш OSINT (`api_cache`):** `shodan_ip`, `virustotal`, `abuseipdb_check`, `otx`, `censys_view`, `censys_search` проверяют SQLite-кэш **до** списания квоты. Ответ из кэша содержит `"cached": true`, `cache_age_seconds`, `cache_ttl_remaining`, не тратит квоту и при публикации маркируется как **`HISTORICAL`**. Негативные/ошибочные ответы кэшируются укороченно (`min(cache_ttl, 21600)` или `86400`). Обход кэша (`--no-cache`) через MCP доступен только в `virustotal(args=["<target>", "full", "--no-cache"])`.
 
 ---
@@ -21,7 +25,7 @@
 | `scanner_health` | `scanner_health()` | — | Проверка доступности внутреннего API сканера (`GET /health`); состояние `execution.lock` не отображает. |
 | `job_status` | `job_status(job_id: str)` | `job_id` | Универсальный опрос статуса очереди `/submit` и raw-фолбэк для `/opt/data/scanner/jobs/<uuid>.json`. |
 | `nmap_status` | `nmap_status(job_id: str)` | `job_id` | Опрос задания `nmap` по UUID; отдаёт `status`, `ports`, хосты; при мёртвом воркере переводит задание в `status: error` (`Nmap worker exited unexpectedly without finalizing job state.`). Вне слота исполнения. |
-| `naabu_status` | `naabu_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `naabu`; при `>50` открытых портов добавляет `warning` о раннем SYN-ACK/рефлекторе Cloudflare WARP и повторной проверке на `06_awg_swe_no_WARP.conf`. Вне слота исполнения. |
+| `naabu_status` | `naabu_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `naabu`; при `>50` открытых портах добавляет `warning` о раннем SYN-ACK/рефлекторе Cloudflare WARP и повторной проверке в no-WARP-окне (см. правило 3). Вне слота исполнения. |
 | `subfinder_status` | `subfinder_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `subfinder` (фактический статус скана в поле `job_status`). Вне слота исполнения. |
 | `nuclei_status` | `nuclei_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `nuclei_audit` (timeout опроса 100 с); поддерживает `status: partial`. Вне слота исполнения. |
 | `testssl_status` | `testssl_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `testssl` (протоколы, шифры, уязвимости). Вне слота исполнения. |
@@ -40,7 +44,7 @@
 | `dns` | `dns(target: str, record_type: str = "A")` | `target` | Forward DNS (`A`, `AAAA`, `MX`, `TXT`, `NS`, `CNAME`, `SOA`) или `PTR` по IP. Фильтрует непубличные IP **только для `A`/`AAAA`**; остальные типы возвращаются дословно. Один тип за вызов. |
 | `doh_dns` | `doh_dns(domain: str, record_type: str = "A")` | `domain` | DNS over HTTPS через Cloudflare (`A`, `AAAA`, `MX`, `TXT`, `NS`, `SOA`, `CNAME`). Возвращает raw-ответ без фильтрации приватных IP. |
 | `dnsx` | `dnsx(domain: str)` | `domain` | Мультизапрос всех базовых DNS-записей домена за один вызов с фильтрацией непубличных IP. `-duc` — обновление словарей/движков отключено. |
-| `jarm` | `jarm(host: str, port: int = 443)` | `host` | Активный TLS-отпечаток JARM (62-символьный хэш). При обрывах через WARP повторять на `06_awg_swe_no_WARP`. |
+| `jarm` | `jarm(host: str, port: int = 443)` | `host` | Активный TLS-отпечаток JARM (62-символьный хэш). При обрывах через WARP повторять в no-WARP-окне (правило 3). |
 | `speedtest` | `speedtest(download_bytes=15000000, upload_bytes=5000000)` | — | Замер пропускной способности (Mbps) и TTFB до Cloudflare (диапазон `1_000_000`–`50_000_000` байт). |
 
 ---
@@ -88,7 +92,7 @@
 | `favicon_hash` | `favicon_hash(target: str)` | `target` | Расчёт MurmurHash3 и MD5 фавиконки (поддерживает SNI, редиректы и self-signed TLS). |
 | `wafw00f` | `wafw00f(url: str)` | `url` | Идентификация WAF перед веб-приложением. https-цель НЕ переписывается на IP (`-sni` нет), только http пиннится через `Host`; полный набор дефолтных заголовков пишется во временный файл `-H`; `Site … appears to be down` → `status: error`. |
 | `katana` | `katana(url: str, depth: int = 2)` | `url` | Краулинг ссылок и эндпоинтов веб-приложения (глубина 1–3). https остаётся по имени хоста (`-sni` нет), http пиннится IP; `-e private-ips`; JSONL-запись с полем `error` → `errors` и `status: error`. |
-| `service_fingerprint` | `service_fingerprint(host: str, ports: str)` | `host`, `ports` | Снятие версий сервисов и баннеров (`nmap -sT -sV -Pn`). Для не-HTTP портов нужен `06_awg_swe_no_WARP`. |
+| `service_fingerprint` | `service_fingerprint(host: str, ports: str)` | `host`, `ports` | Снятие версий сервисов и баннеров (`nmap -sT -sV -Pn`). Для не-HTTP портов нужно no-WARP-окно (правило 3). Пустой баннер ≠ закрытый порт: см. §9. |
 | `usql` | `usql(driver, host, port, user, password=None, database=None, query=None)` | `driver`, `host`, `port`, `user` | Проверка подключения и метаданных СУБД (`mysql`, `postgres`, `mssql`, `clickhouse`, `oracle`). |
 
 ---
@@ -106,8 +110,8 @@
 ### 7. Асинхронные фоновые сканеры (7 инструментов)
 | Инструмент | Сигнатура запуска | Сигнатура опроса | Особенности и ограничения |
 | :--- | :--- | :--- | :--- |
-| `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. Скорость ограничена (`-rate`), `-duc`. **Требует `06_awg_swe_no_WARP`.** |
-| `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`. **Требует `06_awg_swe_no_WARP`.** |
+| `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. Скорость ограничена (`-rate`), `-duc`. **Требует no-WARP-окна (правило 3).** |
+| `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`. **Требует no-WARP-окна (правило 3).** Все команды идут с базовыми флагами `--privileged --noninteractive` (`tools/nmap.py: BASE_NMAP_FLAGS`): процесс воркера — uid `scanner` только с ambient `CAP_NET_RAW`, без `--privileged` nmap проверяет `euid==0` и raw-профили (`-sS/-sN/-sF/-sX/-O`) падают. Профиль `vulscan` **удалён** (NSE-набора `scripts/vulscan` в образе нет, `vulners.nse` есть). Подробности: `../../mcp-server-interaction/references/scanner-nmap.md`. |
 | `subfinder` | `subfinder(args=["domain.com"])` | `subfinder_status(args=["<uuid>"])` | Пассивное перечисление поддоменов (`subfinder` + `findomain`), `-duc` — авто-обновление движков отключено. |
 | `nuclei_audit` | `nuclei_audit(args=["url", "tech,ssl,headers"])` | `nuclei_status(args=["<uuid>"])` | Безопасный аудит конфигураций (`tech`, `ssl`, `dns`, `headers`, `misconfig`) с IP-пиннингом и SNI. Шаблоны только из офлайн-набора `/opt/tools/nuclei-templates` (`-t`, `-duc`, `-ni`, изолированный `-project-path`); при отсутствии каталога — `status: error` до запуска воркера. |
 | `testssl` | `testssl(target="host", port=443)` | `testssl_status(args=["<uuid>"])` | Глубокий аудит TLS/SSL (протоколы, шифры, уязвимости). Требует `hexdump` в образе — иначе `status: error` до запуска воркера. |
@@ -130,3 +134,26 @@
 | `gateway_switch` | `gateway_switch(profile: str, confirm_token: str = None)` | `profile` | Переключение профиля шлюза (требует `CNF-...` токен; только именованные параметры). |
 | `gateway_rotate` | `gateway_rotate(confirm_token: str = None)` | — | Ротация на следующий здоровый профиль (требует `CNF-...` токен; только именованные параметры). |
 | `gateway_check` | `gateway_check()` | — | Принудительная проверка handshake и связности активного туннеля. |
+
+---
+
+### 9. Контракт «пусто ≠ чисто»
+
+Пустой вывод инструмента **не является доказательством отсутствия** находки, пока не сверены `status`, `returncode` и поля ошибок. Отрицательный вердикт («WAF нет», «эндпоинтов нет», «секретов нет», «порт закрыт») выносится только из строки «действительно пусто».
+
+| Инструмент | «Инструмент не смог» | «Действительно пусто» |
+|---|---|---|
+| `httpx` | `status: error` + непустой `errors[]` либо `returncode != 0` | `status: success` **и** `errors[] == []` |
+| `katana` | `status: error` (краулер упал либо выдал только JSONL-записи с `error`) | `status: success` + пустой список эндпоинтов + пустой `errors[]` |
+| `wafw00f` | `status: error`, в т.ч. `ERROR:wafw00f:Site <host> appears to be down` в stderr | `status: success` + `detected_wafs: []` |
+| `web_search` | `status: partial` + непустой `unresponsive_engines` | `status: success` + пустые `results` |
+| `browser_fetch` | `status: error` при `http_status >= 400`; антибот-страница → `status: blocked` | `status: success` |
+| `nuclei_status` | `status: error` / `partial` | `status: finished` + `findings: []` (шаблоны офлайн из `/opt/tools/nuclei-templates`, версия набора = момент сборки образа) |
+| `testssl` | `status: error` + `preflight.hexdump: "missing"` (SC-01: `testssl.sh` требует `hexdump`) | `status: finished` |
+| `gitleaks` | `status: error`; при `fallback_reason` — `git`-режим не отработал, скан перепал в `dir` | `status: success` + пустые находки |
+| `exiftool` | `status: error` / `returncode != 0` | `status: success` + пустой набор тегов |
+| `naabu_status` | `status: error` | `status: finished` + `open_ports: []` — для UDP всё равно `NOT TESTABLE` |
+
+1. `status: error` → вердикт **`NOT TESTABLE`**, никогда `clean` / `none` / `closed`. После трёх однотипных ошибок на одной цели инструмент не повторять.
+2. `status: partial` → результат неполон; в отчёте перечислить, какие источники/движки не ответили.
+3. У CLI-обёрток всегда сверять `returncode`: непустой stdout при `returncode != 0` не делает результат полным.

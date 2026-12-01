@@ -29,13 +29,13 @@
 2. Поиск виртуальных хостов и смежных узлов:
    - `rapiddns(target="<origin_ip>")` (основной) и `hackertarget_reverse(target="<origin_ip>")` (резервный, 50/день)
 
-### Этап 3. Инвентаризация портов и сервисов (в окне `06_awg_swe_no_WARP.conf`)
-1. Проверить доступность профилей (`gateway_profiles()`), переключить шлюз на `06_awg_swe_no_WARP.conf` (`gateway_switch`) и подтвердить качество чистого L3-канала через `gateway_check()` + `speedtest()` (`exit_ip` взять из `gateway_status()`; при деградации туннеля результаты `naabu`/`nmap` не публиковать и повторить переключение).
+### Этап 3. Инвентаризация портов и сервисов (в окне `no-WARP-профиль`)
+1. Проверить доступность профилей (`gateway_profiles()`), переключить шлюз на `no-WARP-профиль` (`gateway_switch`) и подтвердить качество чистого L3-канала через `gateway_check()` + `speedtest()` (`exit_ip` взять из `gateway_status()`; при деградации туннеля результаты `naabu`/`nmap` не публиковать и повторить переключение).
 2. Сканирование портов:
    - `naabu(args=["<target_host>", "standard"])` (или список из `references/port-scan-list.md`) → опрос `naabu_status(args=["<job_id>"])`
 3. Снятие баннеров и версий сервисов:
    - `service_fingerprint(host="<target_host>", ports="<open_ports>")` (при `>20` открытых портов — только срез критичных портов)
-4. Вернуть шлюз на `01_awg_fr.conf` (`gateway_switch`) и подтвердить восстановление WARP-канала через `gateway_check()` + `speedtest()`.
+4. Вернуть шлюз на базовый WARP-профиль (`gateway_switch`) и подтвердить восстановление WARP-канала через `gateway_check()` + `speedtest()`.
 
 ### Этап 4. Веб-стек, TLS и конфигурационный аудит
 1. Веб-зондирование и фингерпринтинг:

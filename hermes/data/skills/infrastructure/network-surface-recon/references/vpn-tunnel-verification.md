@@ -16,9 +16,9 @@ Procedure for verifying the AmneziaWG gateway (`vpn-gateway`) state, active prof
 3. **Gated Switch (only when requested or for active port-scan window):**
    - Call `gateway_switch(profile="<target_profile>")` → capture `CNF-...` token → immediately re-call `gateway_switch(profile="<target_profile>", confirm_token="CNF-...")`.
    - Confirm via `gateway_status()` + `browser_fetch(url="https://1.1.1.1/cdn-cgi/trace")`.
-4. **Mandatory Rollback:** Restore `gateway_switch(profile="01_awg_fr.conf", confirm_token="CNF-...")` and confirm `warp=on` on both channels.
+4. **Mandatory Rollback:** Restore `gateway_switch(profile="<WARP-masked baseline profile>", confirm_token="CNF-...")` and confirm `warp=on` on both channels.
 
 ## Decision Points
-- Switch fails or profile unhealthy: restore `01_awg_fr.conf` immediately and record `NOT TESTABLE`.
+- Switch fails or profile unhealthy: restore the WARP-masked baseline profile immediately and record `NOT TESTABLE`.
 - `gateway_status.exit_ip` diverges from `cdn-cgi/trace` `ip=`: report a routing/DNS mismatch across channels rather than "tunnel down".
 - Two-plane split: HTTPS/TCP timeout while `dns(target="o-o.myaddr.l.google.com", record_type="TXT")` still returns an exit IP → `tunnel-plane-down`, not "host offline".

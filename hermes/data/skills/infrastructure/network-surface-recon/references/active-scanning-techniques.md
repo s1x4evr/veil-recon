@@ -1,10 +1,10 @@
 # Active-Scanning Techniques (WAF, TLS, Anti-Bot, Panels, FTP, Non-Standard Ports, RDP)
 
-Load on active-probe tasks during Phase 2–3 of `network-surface-recon`. Remember: execute all active port scans (`naabu`, `nmap`) and non-HTTP probes inside the `06_awg_swe_no_WARP.conf` egress window.
+Load on active-probe tasks during Phase 2–3 of `network-surface-recon`. Remember: execute all active port scans (`naabu`, `nmap`) and non-HTTP probes inside the no-WARP egress window.
 
 ## 1. WAF / Source-IP Throttling
 Hosts behind a WAF (e.g., `Server: nextgen_0.5`, Cloudflare, UserGate) often throttle **by source IP reputation**, not just `User-Agent`:
-- When the scanner's WARP IP (`AS13335`) receives `403`/`429` or `filtered`, switch to `06_awg_swe_no_WARP.conf` (or rotate via `gateway_rotate`) and re-test.
+- When the scanner's WARP IP (`AS13335`) receives `403`/`429` or `filtered`, switch to the no-WARP profile (or rotate via `gateway_rotate`) and re-test.
 - Never fall back to probing targets directly from the Hermes host shell (`VPS IP rule`).
 
 ## 2. Identifying the WAF Product via TLS Certificate Fingerprint

@@ -17,7 +17,7 @@ Strong attribution relies on the convergence of ≥2 independent infrastructure 
 - **Hosting & Registration Cohort:** Shared origin `ASN`, identical NS pairs, and synchronized registration dates.
 
 ## 3. Interpreting Quiescent / Clean IPs
-- When an IP shows `0` detections in `virustotal` / `abuseipdb_check` / `abuse_ch`, no `PTR`, and all probed ports `filtered` on `06_awg_swe_no_WARP.conf`, classify it as a **quiescent / filtered endpoint** (`no active malicious surface observed`).
+- When an IP shows `0` detections in `virustotal` / `abuseipdb_check` / `abuse_ch`, no `PTR`, and all probed ports `filtered` on the no-WARP profile, classify it as a **quiescent / filtered endpoint** (`no active malicious surface observed`).
 - Absence in passive feeds means **unreported**, not **proven benign**.
 
 ## 4. Egress Verification & Privacy Rules

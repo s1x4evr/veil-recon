@@ -33,7 +33,7 @@ Methodology aligns with:
 1. **Passive-First & Zero-Tipping-Off Posture:**
    - Query zero-touch Threat Intel (`virustotal`, `abuseipdb_check`, `abuse_ch`, `otx`, `shodan_ip`, `bgpview`, `rdap`, `whois`, `crtsh`, `shodan_ctl`, `rapiddns`, `robtex_ip`, `urlscan(action="search")`) **before** sending any packet to suspicious infrastructure.
    - **Never** run directory/parameter brute-forcing (`gobuster`, `ffuf`, `katana`) or aggressive `nmap` profiles against live C2/phishing hosts (triggers adversary alert and infrastructure rotation).
-   - Gentle active fingerprinting (`httpx`, `curl`, `jarm`, `favicon_hash`, `html_artifacts`, `browser_fetch`) is permitted only after passive exhaustion; if `naabu`/`service_fingerprint` is strictly required on a single suspect IP, execute inside the `06_awg_swe_no_WARP.conf` egress window (`../network-surface-recon/SKILL.md` §2.3, `references/scan-profile-selection.md`).
+   - Gentle active fingerprinting (`httpx`, `curl`, `jarm`, `favicon_hash`, `html_artifacts`, `browser_fetch`) is permitted only after passive exhaustion; if `naabu`/`service_fingerprint` is strictly required on a single suspect IP, execute inside the no-WARP egress window (`../network-surface-recon/SKILL.md` §2.3, `references/scan-profile-selection.md`).
 2. **Strict VPS Isolation & Single-Threaded Scanner:**
    - All network contacts with external IoCs MUST run through `scanner` MCP (`http://scanner:8081/mcp`), never from the Hermes host shell.
    - Serialize all `scanner` MCP calls strictly one at a time. Never include operator VPS/gateway IPs in findings.
@@ -112,7 +112,7 @@ Full protocol: `references/traffic-dump-analysis.md`. *(Hermes Agent does not ca
 
 ### Scenario F — Consolidated Per-Node Audit
 1. Passive-first (`bgpview`, `rdap`, `doh_dns`, `rapiddns`, `shodan_ip`, `bulk_ip` → `virustotal`).
-2. Active slice only on authorized own services inside `06_awg_swe_no_WARP.conf` (`naabu` → `service_fingerprint` on critical ports → `httpx`).
+2. Active slice only on authorized own services inside the no-WARP egress window (`naabu` → `service_fingerprint` on critical ports → `httpx`).
 3. Attribute by CIDR block/segment (`references/gosmed-infra-overview.md`); exclude purely internal nodes (`NXDOMAIN` across all public resolvers) from external findings. Deliver via `../security-reporting/references/per-node-audit-report.md`.
 
 ### Scenario G — External Media / Feed Coverage Verification

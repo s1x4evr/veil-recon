@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | Пассивная разведка периметра | `TA0043` (`T1596`, `T1590`, `T1593`) | `whois`, `rdap`, `bgpview`, `robtex_ip`, `crtsh`, `shodan_ctl`, `subfinder`, `dns`, `dnsx`, `doh_dns` |
 | Поиск утечек идентичности | `TA0043` (`T1589.001`, `T1589.002`) | `theharvester`, `email_harvest`, `email_breach_check` |
-| Активное сканирование портов | `TA0007` Discovery (`T1046` Network Service Discovery) | `naabu`, `nmap`, `service_fingerprint` (в окне `06_awg_swe_no_WARP.conf`) |
+| Активное сканирование портов | `TA0007` Discovery (`T1046` Network Service Discovery) | `naabu`, `nmap`, `service_fingerprint` (в окне `no-WARP-профиль`) |
 | Аудит конфигураций и уязвимостей | `TA0043` (`T1595.002` Vulnerability Scanning) | `httpx`, `testssl`, `nuclei_audit`, `enrich_cve`, `shodan_cve` |
 
 ## 3. Правило заполнения таблицы в отчёте

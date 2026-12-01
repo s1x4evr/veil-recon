@@ -1,11 +1,11 @@
 # Driving the `scanner` `nmap` Tool (fix×8)
 
-## 1. Egress Prerequisite (`no_WARP` Window)
+## 1. Egress Prerequisite (no-WARP window)
 Before running **any** `nmap` profile:
-1. Inform the operator of the target IP, profile, and temporary switch to `06_awg_swe_no_WARP.conf`.
-2. Call `gateway_switch(profile="06_awg_swe_no_WARP.conf")`, verify via `gateway_status` and `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` (`warp=off`).
+1. Inform the operator of the target IP, profile, and the temporary switch to the **no-WARP egress profile**. Resolve its name at runtime — `gateway_profiles()` is the only source of truth; profile names are operator-owned and change without notice (see `../../network-surface-recon/references/vpn-gateway-inventory.md`).
+2. Call `gateway_switch(profile="<no-WARP profile from gateway_profiles()>")`, verify via `gateway_status` and `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` (`warp=off`).
 3. Run `nmap` and poll `nmap_status(job_id=...)` until `"finished"` or `"error"`.
-4. Always restore `gateway_switch(profile="01_awg_fr.conf")` afterwards and verify `warp=on`.
+4. Always restore `gateway_switch(profile="<WARP-masked baseline profile>")` afterwards and verify `warp=on`. If `VPN_DEFAULT_PROFILE` in `vpn-gateway/docker-compose.yml` names a profile that is absent from `gateway_profiles()`, the baseline is **not** guaranteed after a restart — say so in the report instead of claiming "baseline restored".
 
 ## 2. MCP Argument Schema
 `nmap` uses **named parameters** (not `args=[...]`):
@@ -34,7 +34,7 @@ Policy (`configs/policy.yaml`): default `timeout: 30`, `max_timeout: 1800` (30 m
 | `full-ports` | No | **Yes** | `-sT -p- -Pn --min-rate 1000 --max-retries 2` |
 | `ids-audit` | Yes + `mode` | **Yes** | `-sT/-sS/-sF/-sN/-sX -Pn -p <ports>` |
 
-Every command above is prefixed with the base flags `--privileged --noninteractive` (`tools/nmap.py: BASE_NMAP_FLAGS`). `--privileged` is what makes raw profiles (`-sS/-sN/-sF/-sX/-O/-A`) work for the unprivileged `scanner` user (uid 1001) that holds only **ambient** `CAP_NET_RAW` — without it nmap aborts with `You requested a scan type which requires root privileges`. `--noninteractive` prevents nmap from stopping on script/error prompts inside the headless worker.
+Every command above is prefixed with the base flags `--privileged --noninteractive` (`tools/nmap.py: BASE_NMAP_FLAGS`). `--privileged` is what makes raw profiles (`-sS/-sN/-sF/-sX/-O/-A`) work for the unprivileged `scanner` user that holds only **ambient** `CAP_NET_RAW` — without it nmap aborts with `You requested a scan type which requires root privileges`. Live state: `uid=1001`, `CapEff = CapAmb = 0x2000` (only `CAP_NET_RAW`), `no-new-privileges:true`, so `setcap`/`setuid` escalation is impossible. Do not hardcode the uid in reports — the image creates the user without `-u`, read it as `id -u scanner` inside the container. The stale comments in `scanner/docker-compose.yml` (`cap_add`, SC-08) and `scanner/start-scanner.sh` still claim raw profiles are unavailable under this user; that predates Batch 3A and is contradicted by `BASE_NMAP_FLAGS` plus live `-sS`/`-O`/`-sF`/`-sN`/`-sX` runs (`rc=0`, `OS detection performed`). `--noninteractive` prevents nmap from stopping on script/error prompts inside the headless worker.
 
 The former `vulscan` profile is **removed** (Batch 3A): the `vulscan` NSE script set is not installed in the image (`vulners.nse` is), so the profile always failed with `ERROR: The NSE library directory "scripts/vulscan" was not found`. Use `vulners` or `vuln` instead.
 

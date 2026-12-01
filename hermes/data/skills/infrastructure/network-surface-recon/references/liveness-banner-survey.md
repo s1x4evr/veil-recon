@@ -1,6 +1,6 @@
 # Probe-to-Verdict Mapping (Liveness vs. Service Banner)
 
-Port reachability and service identification are distinct claims and require separate probes through the `scanner` MCP (`v1.30.0`). Remember to switch the gateway to `06_awg_swe_no_WARP.conf` before active port scans or non-HTTP probes.
+Port reachability and service identification are distinct claims and require separate probes through the `scanner` MCP (`v1.30.0`). Remember to switch the gateway to the no-WARP profile before active port scans or non-HTTP probes.
 
 ## Tool Contract (`scanner` MCP)
 
@@ -9,7 +9,7 @@ Port reachability and service identification are distinct claims and require sep
 | Outbound egress IP | `network(action="ip")` | Returns the scanner container's current public egress IP (`source: "egress-echo"`). |
 | TCP port reachability | `network(action="check", host="<host>", port=<port>)` | TCP connect check (`reachable: true/false`, `Connection refused`, or `timed out`). Never returns a banner. |
 | Live TCP banner / version / OS | `service_fingerprint(host="<host>", ports="80,443")` | Banner, product, version, and OS metadata via `nmap -sT -sV -Pn`. Empty version when hidden by server -> `service: NOT TESTABLE`, never `closed`. |
-| Port discovery (TCP/UDP) | `naabu(args=["<host>", "<profile_or_ports>"])` + `naabu_status(args=["<job_id>"])` | Discovered open ports (supports UDP via `u:53`). Requires `06_awg_swe_no_WARP.conf`. |
+| Port discovery (TCP/UDP) | `naabu(args=["<host>", "<profile_or_ports>"])` + `naabu_status(args=["<job_id>"])` | Discovered open ports (supports UDP via `u:53`). Requires the no-WARP profile. |
 | HTTP(S) & TLS details | `httpx(target="<host>", ports="80,443")` + `curl(url="<url>", head_only=True)` | Status codes, redirects, TLS cert (`CN`/`SAN`/`Issuer`), `Server` header. |
 | Full NSE service/script probe | `nmap(profile="services"\|"default"\|"http"\|"mail"\|"ftp", target="<host>", ports="<ports>")` | Detailed service banners and safe NSE script output (poll via `nmap_status(job_id="...")`). |
 
