@@ -8,24 +8,68 @@ services:
       HERMES_UID: "10000"
       HERMES_GID: "10000"
 
+    # HM-02: файл обязателен — без него `docker compose config` падает, а агент
+    # стартует без ключей провайдеров. Шаблон: ./data/.env.example
     env_file:
       - ./data/.env
+
+    # HM-08: минимальный профиль возможностей. Образ стартует от root и в s6-overlay
+    # stage2-hook.sh делает UID/GID-ремап (usermod/groupmod) и chown /opt/data,
+    # поэтому полный cap_drop: ALL ломает загрузку — оставлен только необходимый набор.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - FOWNER
+      - DAC_OVERRIDE
 
     security_opt:
       - no-new-privileges:true
 
+    # HM-08: образ 4.66 GB с полным доступом к терминалу — лимиты обязательны,
+    # иначе один агент съезжает узел целиком (на хосте живут ещё 4 контейнера).
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 512
+
+    # HM-08: `hermes gateway status` возвращает rc=0 и когда gateway не запущен (проверено
+    # в образе), поэтому healthcheck проверяет процесс демона. Паттерн в скобках — чтобы
+    # pgrep не находил собственную командную строку healthcheck'а (наивный 'gateway run'
+    # совпадал ещё и с rc.init, и с самим sh -c → вечно «healthy»; проверено в контейнере).
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'hermes_cl[i].main' > /dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
     volumes:
       - ./data:/opt/data
+      # HM-05: общий каталог обмена Hermes <-> scanner. Один именованный external volume
+      # (создаётся bootstrap-networks.sh) монтируется в /opt/data/uploads у Hermes и у
+      # scanner — только пути внутри него видны инструментам exiftool/gitleaks в сканере.
+      - osint-uploads:/opt/data/uploads
 
     command:
       - gateway
       - run
 
     networks:
+      # HM-07: ОСОЗНАННОЕ ИСКЛЮЧЕНИЕ из правила «весь egress через vpn-gateway».
+      # hermes_default НЕ internal: агенту штатно нужен прямой выход к LLM-API
+      # (openrouter.ai, anymodel.org) и к Telegram Bot API. Сканер целей через
+      # этот контейнер не ходит: все внешние проверки идут строго через MCP `scanner`
+      # (hermes-scanner, gw_priority: 0 → шлюз 172.30.0.2).
       hermes_default:
         gw_priority: 100
       hermes-scanner:
         gw_priority: 0
+
+volumes:
+  osint-uploads:
+    external: true
 
 networks:
   hermes_default:

@@ -30,8 +30,13 @@ export PATH="/usr/local/bin:/usr/src/app/node_modules/.bin:$PATH"
 cd /usr/src/app
 
 if id -u blessuser >/dev/null 2>&1; then
-    echo "[browser-init] Dropping privileges to blessuser"
-    exec su -s /bin/bash blessuser -c "export PATH='$PATH'; exec /usr/bin/dumb-init -- node build/index.js"
+    uid="$(id -u blessuser)"
+    gid="$(id -g blessuser)"
+    echo "[browser-init] Dropping privileges to blessuser (uid=$uid gid=$gid)"
+    # BR-09: setpriv вместо `su -s /bin/bash blessuser -c "..."` — аргументы идут массивом
+    # execve, PATH не подставляется вложенной оболочке (путь с пробелом не ломает команду),
+    # разделитель -- обязателен. Окружение (включая PATH выше) сохраняется setpriv.
+    exec setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/dumb-init -- node build/index.js
 else
     exec /usr/bin/dumb-init -- node build/index.js
 fi

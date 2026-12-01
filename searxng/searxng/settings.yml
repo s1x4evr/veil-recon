@@ -5,10 +5,15 @@ general:
   instance_name: "Hermes SearXNG"
 
 server:
-  secret_key: secret_key
+  # SX-01: secret_key намеренно отсутствует — значение подаётся только через
+  # SEARXNG_SECRET (searxng/.env, см. searxng/.env.example). Публичный плейсхолдер
+  # в репозитории подписывал сессии/CSRF известным ключом.
   bind_address: "0.0.0.0"
   port: 8080
-  base_url: http://searxng:8080/
+  # SX-03: base_url убран — единственный источник истины SEARXNG_BASE_URL в docker-compose.yml
+  # SX-04: limiter оставлен выключенным осознанно: сеть hermes-scanner делается internal: true
+  # (bootstrap-networks.sh), а limiter отдаёт 429 вместо JSON-ответов сканеру.
+  # Ограничение источника — на шлюзе и в квотах сканера (wrappers/quotas.py).
   limiter: false
 
 search:

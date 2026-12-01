@@ -73,12 +73,25 @@ Dockerfile клонирует `--depth 1` без тега (инвентарь D1
 - Бинарник **присутствует** (инвентарь предполагал отсутствие `procps`) → вывод D18 о «нет sysctl» **не подтвердился**.
 - Но запись запрещена на уровне монтирования: в непривилегированном контейнере
   `sysctl -w net.ipv4.ip_forward=1` → `sysctl: setting key "net.ipv4.ip_forward", ignoring: Read-only file system`.
-  `entrypoint.sh:12-15` глушит это через `|| true` → **фактический риск подтверждён, но с другой причиной**.
-- `net.ipv4.ip_forward` — не-namespaced sysctl: его нельзя задать ни через compose `sysctls:`, ни из
-  контейнера; он общий с хостом. На данном хосте `/proc/sys/net/ipv4/ip_forward = 1`, поэтому форвардинг
-  работает «случайно», а не благодаря entrypoint.
-- Аналогично `net.ipv4.conf.all.src_valid_mark=1` — не-namespaced; `net.ipv6.conf.*.disable_ipv6` —
-  namespaced, но в compose `vpn-gateway` блок `sysctls:` отсутствует (в отличие от `searxng`).
+  `entrypoint.sh:12-15` глушил это через `|| true` → **фактический риск подтверждён, но с другой причиной**.
+- **ИСПРАВЛЕНО (2026-11-30, VG-01) и уточнено (DOC-01):** утверждение «`net.ipv4.ip_forward` и
+  `net.ipv4.conf.all.src_valid_mark` — не-namespaced, их нельзя задать через compose `sysctls:`»
+  **опровергнуто пробой**. Через `docker run --sysctl …` (он же блок `sysctls:` в compose) применяются
+  **все четыре** ключа, значение читается внутри контейнера как `1`:
+
+  ```text
+  docker run --rm --sysctl net.ipv4.ip_forward=1                        --entrypoint sh ubuntu:24.04 -c 'sysctl -n net.ipv4.ip_forward'                        # 1
+  docker run --rm --sysctl net.ipv4.conf.all.src_valid_mark=1           --entrypoint sh ubuntu:24.04 -c 'sysctl -n net.ipv4.conf.all.src_valid_mark'          # 1
+  docker run --rm --sysctl net.ipv6.conf.all.disable_ipv6=1             --entrypoint sh ubuntu:24.04 -c 'sysctl -n net.ipv6.conf.all.disable_ipv6'            # 1
+  docker run --rm --sysctl net.netfilter.nf_conntrack_max=65536         --entrypoint sh ubuntu:24.04 -c '…'                                                   # Error response from daemon: permission denied
+  ```
+
+- Значит: `net.ipv4.ip_forward`, `net.ipv4.conf.all.src_valid_mark`, `net.ipv6.conf.all.disable_ipv6`,
+  `net.ipv6.conf.default.disable_ipv6` — задаются в `vpn-gateway/docker-compose.yml` (блок `sysctls:`),
+  а `entrypoint.sh` теперь только **проверяет** значения (fail-fast при `ip_forward`/`src_valid_mark`,
+  WARN при IPv6) и не пытается их записывать.
+- Действительно недоступен из контейнера только не-namespaced `net.netfilter.*`
+  (`nf_conntrack_max`) — его настраивают на хосте через `/etc/sysctl.d/` (X-07).
 
 ## 7. Прочее
 

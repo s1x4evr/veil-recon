@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -8,9 +9,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+# httpx/fastapi/pydantic ставятся в образ vpn-gateway через apt (см. Dockerfile),
+# на хосте их нет — unresolved-import ниже является артефактом окружения.
+import httpx  # pyright: ignore[reportMissingImports]
+from fastapi import Depends, FastAPI, Header, HTTPException  # pyright: ignore[reportMissingImports]
+from pydantic import BaseModel  # pyright: ignore[reportMissingImports]
 
 PROFILES_DIR = Path(os.getenv("VPN_PROFILES_DIR", "/etc/amnezia/profiles"))
 RUN_DIR = Path("/run/amnezia")
@@ -23,13 +26,26 @@ CHECK_INTERVAL = int(os.getenv("VPN_CHECK_INTERVAL", "15"))
 FAIL_THRESHOLD = int(os.getenv("VPN_FAIL_THRESHOLD", "2"))
 PROBE_TIMEOUT = float(os.getenv("VPN_PROBE_TIMEOUT", "2.5"))
 DEFAULT_PROFILE = os.getenv("VPN_DEFAULT_PROFILE", "").strip()
-API_TOKEN = os.getenv("VPN_API_TOKEN", "").strip()
+# VG-09: TLS у probe-запросов проверяется по умолчанию; отключение — только явным env
+TLS_VERIFY = os.getenv("VPN_TLS_VERIFY", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 PROBE_URLS = [
-    "https://1.1.1.1/cdn-cgi/trace",
-    "https://ifconfig.me/ip",
-    "https://api.ipify.org",
+    u.strip()
+    for u in os.getenv(
+        "VPN_PROBE_URLS",
+        "https://1.1.1.1/cdn-cgi/trace,https://ifconfig.me/ip,https://api.ipify.org",
+    ).split(",")
+    if u.strip()
 ]
+
+# VG-03: fail-closed. Пустой токен = полностью открытый API управления VPN-шлюзом
+# (/switch, /rotate) для любого контейнера в 172.30/24 и 172.31/24.
+API_TOKEN = os.getenv("VPN_API_TOKEN", "").strip()
+if not API_TOKEN:
+    raise RuntimeError(
+        "VPN_API_TOKEN is not set: refusing to start an unauthenticated VPN control API "
+        "(set it in vpn-gateway/.env, see vpn-gateway/.env.example)"
+    )
 
 
 class SwitchRequest(BaseModel):
@@ -76,12 +92,13 @@ state = GatewayState()
 
 
 def verify_auth(authorization: Optional[str] = Header(default=None)) -> None:
-    if not API_TOKEN:
-        return
+    if not API_TOKEN:  # защита на случай обхода проверки на старте
+        raise HTTPException(status_code=500, detail="API token is not configured")
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer token")
     token = authorization.split(" ", 1)[1].strip()
-    if token != API_TOKEN:
+    # VG-04: constant-time сравнение
+    if not hmac.compare_digest(token, API_TOKEN):
         raise HTTPException(status_code=403, detail="Invalid API token")
 
 
@@ -167,7 +184,7 @@ async def probe_tunnel() -> Dict[str, Any]:
         retries=0,
     )
     last_err = "timeout"
-    async with httpx.AsyncClient(transport=transport, timeout=PROBE_TIMEOUT, verify=False) as client:
+    async with httpx.AsyncClient(transport=transport, timeout=PROBE_TIMEOUT, verify=TLS_VERIFY) as client:
         for url in PROBE_URLS:
             t0 = time.monotonic()
             try:

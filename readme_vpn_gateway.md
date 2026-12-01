@@ -14,7 +14,7 @@
   * `searxng` → `172.30.0.4`
   * `browser` → `172.30.0.10`
 * **Туннельный интерфейс (`wg0`):** userspace-туннель `amneziawg-go` с `MTU=1280` и автоматическим `TCPMSS --clamp-mss-to-pmtu`.
-* **Изоляция IPv6:** на уровне ядра контейнера принудительно отключён (`net.ipv6.conf.all.disable_ipv6=1`), что исключает утечки по IPv6.
+* **Изоляция IPv6:** отключается **блоком `sysctls:` в `docker-compose.yml`** (`net.ipv6.conf.all.disable_ipv6=1`, `net.ipv6.conf.default.disable_ipv6=1`), а не записью из `entrypoint.sh` — в непривилегированном контейнере `/proc/sys` смонтирован read-only, и `sysctl -w` внутри контейнера гарантированно падает. `entrypoint.sh` только проверяет эти значения и падает, если `net.ipv4.ip_forward` / `net.ipv4.conf.all.src_valid_mark` не равны `1`. Это исключает утечки по IPv6.
 
 ### Схема прохождения трафика
 

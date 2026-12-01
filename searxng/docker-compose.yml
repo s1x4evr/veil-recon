@@ -16,8 +16,12 @@ services:
 
     environment:
       - SEARXNG_BASE_URL=http://searxng:8080/
-      - UWSGI_WORKERS=4
-      - UWSGI_THREADS=4
+      # SX-01: секрет подписи сессий/CSRF только из env (в settings.yml его быть не должно)
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?SEARXNG_SECRET is required (see searxng/.env.example)}
+      # SX-02: образ запускает Granian, uwsgi в образе отсутствует —
+      # UWSGI_WORKERS/UWSGI_THREADS были мёртвыми переменными
+      - GRANIAN_WORKERS=4
+      - GRANIAN_THREADS=4
 
     cap_drop:
       - ALL
