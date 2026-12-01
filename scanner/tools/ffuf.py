@@ -16,7 +16,7 @@ import uuid
 
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
-from wrappers.validation import ValidationError, parse_and_validate_url
+from wrappers.validation import ValidationError, parse_and_validate_url, parse_literal
 
 JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
 WORDLISTS_ROOT = Path("/opt/tools/wordlists").resolve()
@@ -35,6 +35,7 @@ job_file = cfg["job_file"]
 out_json = cfg["out_json"]
 pinned_url = cfg["pinned_url"]
 host_header = cfg["host_header"]
+sni_host = cfg.get("sni_host")
 wordlist = cfg["wordlist"]
 binary = cfg["binary"]
 worker_timeout = int(cfg.get("worker_timeout", 540))
@@ -87,7 +88,14 @@ cmd = [
     "-s",
     "-t", "20",
     "-rate", "50",
+    # SC-28: without this ffuf starts an interactive console that keeps stdin open and
+    # can hang a non-interactive worker.
+    "-noninteractive",
 ]
+if sni_host:
+    # SC-07 analogue: ffuf dials the pinned IP, so TLS ServerName must be restored.
+    # `-sni` does not accept the FUZZ keyword, hence the guard in validate().
+    cmd.extend(["-sni", sni_host])
 
 try:
     proc = subprocess.run(
@@ -128,6 +136,18 @@ def _pin_url_to_ip(raw_url: str, target_ip: str) -> tuple[str, str]:
     return pinned_url, host_header
 
 
+def _sni_host(raw_url: str) -> str | None:
+    """Hostname to restore as TLS SNI, or None when it is unusable for `-sni`."""
+    parsed = urlsplit(raw_url)
+    hostname = parsed.hostname or ""
+    if parsed.scheme != "https" or not hostname:
+        return None
+    if parse_literal(hostname) is not None or "FUZZ" in hostname.upper():
+        # ffuf: "-sni ... does not support FUZZ keyword".
+        return None
+    return hostname
+
+
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) not in {1, 2}:
         raise ValidationError("Usage: ffuf <url_with_FUZZ> [wordlist_path]")
@@ -151,11 +171,14 @@ def validate(args: list) -> list:
             raise ValidationError("Wordlist must be a valid file inside /opt/tools/wordlists/")
         wordlist = str(resolved_wl)
 
-    return [raw_url, pinned_url, host_header, wordlist]
+    return [raw_url, pinned_url, host_header, wordlist, _sni_host(raw_url)]
 
 
 def execute(args: list, timeout: int = 600) -> dict:
-    raw_url, pinned_url, host_header, wordlist = args
+    if len(args) == 5:
+        raw_url, pinned_url, host_header, wordlist, sni_host = args
+    else:
+        raw_url, pinned_url, host_header, wordlist, sni_host = validate(list(args))
     binary = shutil.which("ffuf") or "/opt/tools/bin/ffuf"
 
     try:
@@ -190,6 +213,7 @@ def execute(args: list, timeout: int = 600) -> dict:
         "out_json": out_json,
         "pinned_url": pinned_url,
         "host_header": host_header,
+        "sni_host": sni_host,
         "wordlist": wordlist,
         "binary": binary,
         "worker_timeout": worker_timeout,

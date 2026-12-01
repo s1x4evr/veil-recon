@@ -22,6 +22,9 @@ SERVICE_CONFIGS = {
     "urlscan": {"limit": 1000, "period": "day", "min_interval": 1.0},
     "otx": {"limit": 2000, "period": "day", "min_interval": 0.2},
     "circl": {"limit": 100, "period": "day", "min_interval": 0.5},
+    # SC-15: abuse.ch aggregates up to 3 upstream calls per indicator, hibp is one call.
+    "abuse_ch": {"limit": 200, "period": "day", "min_interval": 0.5},
+    "hibp": {"limit": 100, "period": "day", "min_interval": 1.0},
 }
 
 DEFAULT_SERVICE_CONFIG = {"limit": 30, "period": "day", "min_interval": 1.0}

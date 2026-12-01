@@ -29,7 +29,7 @@
 | `ffuf_status` | `ffuf_status(args: list[str])` — `args=["<uuid>"]` | `args` | Опрос задания `ffuf` (в URL задания обязателен маркер `FUZZ`); частичный результат — `partial`. Вне слота исполнения. |
 | `bulk_ip` | `bulk_ip(ips: list[str])` | `ips` | Параллельный триаж до 50 IPv4/IPv6 (BGPView, AbuseIPDB, abuse.ch). Всегда возвращает `"vt_checked": false`. |
 | `bulk_dns` | `bulk_dns(domains: list[str])` | `domains` | Параллельный DNS-резолвинг до 100 доменов (IDNA + фильтрация непубличных IP). |
-| `api_limits` | `api_limits(args: list[str] = None)` | — | Проверка остатка суточных/месячных квот (Censys, VT, AbuseIPDB и др.). |
+| `api_limits` | `api_limits(args: list[str] = None)` | — | Проверка остатка суточных/месячных квот (Censys, VT, AbuseIPDB, `abuse_ch`, `hibp` и др.). |
 
 ---
 
@@ -39,7 +39,7 @@
 | `network` | `network(action="ip"\|"check", host=None, port=None)` | — | `action="ip"` — внешний egress IP сканера; `action="check"` — TCP-коннект (`reachable`). |
 | `dns` | `dns(target: str, record_type: str = "A")` | `target` | Forward DNS (`A`, `AAAA`, `MX`, `TXT`, `NS`, `CNAME`, `SOA`) или `PTR` по IP. Фильтрует непубличные IP **только для `A`/`AAAA`**; остальные типы возвращаются дословно. Один тип за вызов. |
 | `doh_dns` | `doh_dns(domain: str, record_type: str = "A")` | `domain` | DNS over HTTPS через Cloudflare (`A`, `AAAA`, `MX`, `TXT`, `NS`, `SOA`, `CNAME`). Возвращает raw-ответ без фильтрации приватных IP. |
-| `dnsx` | `dnsx(domain: str)` | `domain` | Мультизапрос всех базовых DNS-записей домена за один вызов с фильтрацией непубличных IP. |
+| `dnsx` | `dnsx(domain: str)` | `domain` | Мультизапрос всех базовых DNS-записей домена за один вызов с фильтрацией непубличных IP. `-duc` — обновление словарей/движков отключено. |
 | `jarm` | `jarm(host: str, port: int = 443)` | `host` | Активный TLS-отпечаток JARM (62-символьный хэш). При обрывах через WARP повторять на `06_awg_swe_no_WARP`. |
 | `speedtest` | `speedtest(download_bytes=15000000, upload_bytes=5000000)` | — | Замер пропускной способности (Mbps) и TTFB до Cloudflare (диапазон `1_000_000`–`50_000_000` байт). |
 
@@ -59,7 +59,7 @@
 | `robtex_ip` | `robtex_ip(target: str)` | `target` | BGP-маршруты, GeoIP и пассивный rDNS через Robtex. |
 | `hackertarget_reverse` | `hackertarget_reverse(target: str)` | `target` | Поиск соседей на общем IP (Shared Hosting, резервный источник, лимит 50/день). |
 | `theharvester` | `theharvester(domain: str, source="duckduckgo,hackertarget", limit=50)` | `domain` | Сбор email/хостов (`PROFILES`: `passive_surface`, `full_passive`, `search_only`; `limit`: `50..1000`; срез `MAX_RETURNED_HOSTS=100`, `MAX_RETURNED_EMAILS=30` + флаг `truncated`; Subdomain Takeover через legacy `args=["<domain>", "<src>", "300", "--takeover"]`). |
-| `web_search` | `web_search(query: str, max_results: int = 10)` | `query` | Метапоиск через локальный SearXNG (`max_results` усекается до `1..30`, длина запроса `<= 512` символов, встроенный rate-limit `2.5 с` между вызовами). |
+| `web_search` | `web_search(query: str, max_results: int = 10)` | `query` | Метапоиск через локальный SearXNG (`SEARXNG_URL` берётся из окружения, `max_results` усекается до `1..30`, длина запроса `<= 512` символов, rate-limit `2.5 с`). Пустая выдача при отвалившихся движках → `status: partial` + `unresponsive_engines` (не «ничего не найдено»). |
 
 ---
 
@@ -68,26 +68,26 @@
 | :--- | :--- | :--- | :--- |
 | `virustotal` | `virustotal(target: str, full: bool = False)` | `target` | Репутация домена/IP/хэша по VT v3 (rate-limit ~4 req/min). Кэш TTL `86400 с`; обход кэша только через `args=["<target>", "full", "--no-cache"]`. |
 | `abuseipdb_check` | `abuseipdb_check(target: str)` | `target` | Проверка Abuse Confidence Score и категорий жалоб по IP. Серверный кэш TTL `43200 с` (12 ч). |
-| `abuse_ch` | `abuse_ch(target: str, service: str = "auto")` | `target` | Проверка по базам ThreatFox (`threatfox`), URLhaus (`urlhaus`), MalwareBazaar (`malwarebazaar`). |
+| `abuse_ch` | `abuse_ch(target: str, service: str = "auto")` | `target` | Проверка по базам ThreatFox (`threatfox`), URLhaus (`urlhaus`), MalwareBazaar (`malwarebazaar`). Квота `abuse_ch` (лимит/мин. интервал в `wrappers/quotas.py`), при ошибке апстрима кредит возвращается. |
 | `otx` | `otx(target: str, section: str = "auto")` | `target` | Пульсы угроз AlienVault OTX с агрегацией `top_tags`. Серверный кэш TTL `21600 с` (6 ч; обход кэша из MCP недоступен). |
 | `urlscan` | `urlscan(query_or_url: str, action: str = "auto")` | `query_or_url` | Поиск (`search`) или отправка URL (`submit`) в URLScan.io. |
 | `censys_view` | `censys_view(target: str)` | `target` | Просмотр сервисов/TLS хоста в Censys Platform API (1 кредит; проверять `api_limits`). Кэш TTL `604800 с` (7 сут). |
 | `censys_search` | `censys_search(query: str)` | `query` | Поисковый пивотинг Censys (1 кредит). Кэш TTL `86400 с` (24 ч). |
 | `email_harvest` | `email_harvest(url: str)` | `url` | Извлечение публичных email-адресов со страниц сайта. |
-| `email_breach_check` | `email_breach_check(email: str)` | `email` | Проверка email по публичным базам утечек (выдерживать паузу ~60с между вызовами). |
+| `email_breach_check` | `email_breach_check(email: str)` | `email` | Проверка email по публичным базам утечек (выдерживать паузу ~60с между вызовами). Квота `hibp` (XposedOrNot), при ошибке апстрима кредит возвращается. |
 
 ---
 
 ### 5. Веб-разведка, активные зонды и БД
 | Инструмент | Сигнатура MCP | Обязательные поля | Назначение и лимиты |
 | :--- | :--- | :--- | :--- |
-| `curl` | `curl(url: str, head_only: bool = False, headers: list[str] = None)` | `url` | HTTP/HTTPS-запрос с IP-пиннингом (`--resolve`), до 10 заголовков `-H` (`<=1024` байт, `proxy-*` запрещены), без авто-редиректов. |
-| `httpx` | `httpx(target: str, ports: str = None, headers: list[str] = None)` | `target` | Зондирование веб-технологий, кодов ответа и TLS-сертификатов (1 хост за вызов). |
-| `browser_fetch` | `browser_fetch(url: str, wait_selector: str = "")` | `url` | Рендер страницы в изолированном Chromium (DOM, антибот-статус, счётчики YM/GA). |
+| `curl` | `curl(url: str, head_only: bool = False, headers: list[str] = None)` | `url` | HTTP/HTTPS-запрос с IP-пиннингом (`--resolve`), до 10 заголовков `-H` (`<=1024` байт, `proxy-*` запрещены), без авто-редиректов. Ответ ограничен `--max-filesize`, в результате флаг `truncated`. |
+| `httpx` | `httpx(target: str, ports: str = None, headers: list[str] = None)` | `target` | Зондирование веб-технологий, кодов ответа и TLS-сертификатов (1 хост за вызов). При пиннинге IP на https SNI сохраняется через `-sni`; `-duc`/`-nc`; пустой список пробсов при ошибке TLS → `status: error` + `errors`, а не «веб-сервисов нет». |
+| `browser_fetch` | `browser_fetch(url: str, wait_selector: str = "")` | `url` | Рендер страницы в изолированном Chromium (DOM, антибот-статус, счётчики YM/GA). Пиннинг через `--host-resolver-rules=MAP <host> <ip>` (заголовок `Host` через `setExtraHTTPHeaders` запрещён Chromium), плюс `stealth` внутри `launch`, `?blockAds=true`, `--force-webrtc-ip-handling-policy` и `--disable-features=AsyncDns`. Реальный код цели берётся из заголовка Browserless `X-Response-Code` → поле `http_status` (`4xx/5xx` → `status: error`). |
 | `html_artifacts` | `html_artifacts(url: str)` | `url` | Детерминированный парсер трекеров (YM/GA/GTM/VK), CMS-маркеров, телефонов и Schema.org. |
 | `favicon_hash` | `favicon_hash(target: str)` | `target` | Расчёт MurmurHash3 и MD5 фавиконки (поддерживает SNI, редиректы и self-signed TLS). |
-| `wafw00f` | `wafw00f(url: str)` | `url` | Идентификация WAF перед веб-приложением. |
-| `katana` | `katana(url: str, depth: int = 2)` | `url` | Краулинг ссылок и эндпоинтов веб-приложения (глубина 1–3). |
+| `wafw00f` | `wafw00f(url: str)` | `url` | Идентификация WAF перед веб-приложением. https-цель НЕ переписывается на IP (`-sni` нет), только http пиннится через `Host`; полный набор дефолтных заголовков пишется во временный файл `-H`; `Site … appears to be down` → `status: error`. |
+| `katana` | `katana(url: str, depth: int = 2)` | `url` | Краулинг ссылок и эндпоинтов веб-приложения (глубина 1–3). https остаётся по имени хоста (`-sni` нет), http пиннится IP; `-e private-ips`; JSONL-запись с полем `error` → `errors` и `status: error`. |
 | `service_fingerprint` | `service_fingerprint(host: str, ports: str)` | `host`, `ports` | Снятие версий сервисов и баннеров (`nmap -sT -sV -Pn`). Для не-HTTP портов нужен `06_awg_swe_no_WARP`. |
 | `usql` | `usql(driver, host, port, user, password=None, database=None, query=None)` | `driver`, `host`, `port`, `user` | Проверка подключения и метаданных СУБД (`mysql`, `postgres`, `mssql`, `clickhouse`, `oracle`). |
 
@@ -106,13 +106,13 @@
 ### 7. Асинхронные фоновые сканеры (7 инструментов)
 | Инструмент | Сигнатура запуска | Сигнатура опроса | Особенности и ограничения |
 | :--- | :--- | :--- | :--- |
-| `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. **Требует `06_awg_swe_no_WARP`.** |
+| `naabu` | `naabu(args=["target", "profile\|ports"])` | `naabu_status(args=["<uuid>"])` | Профили: `quick`, `standard`, `extended`, `web`, `databases`, `infra_k8s`, `network_mgmt`, `full`. Скорость ограничена (`-rate`), `-duc`. **Требует `06_awg_swe_no_WARP`.** |
 | `nmap` | `nmap(profile, target, ports=None, mode=None, confirm_token=None)` | `nmap_status(job_id="<uuid>")` | Non-gated: `quick`, `services`, `default`, `safe`, `http`, `mail`, `ftp`. Gated (`CNF-...`): `os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`. **Требует `06_awg_swe_no_WARP`.** |
-| `subfinder` | `subfinder(args=["domain.com"])` | `subfinder_status(args=["<uuid>"])` | Пассивное перечисление поддоменов (`subfinder` + `findomain`). |
-| `nuclei_audit` | `nuclei_audit(args=["url", "tech,ssl,headers"])` | `nuclei_status(args=["<uuid>"])` | Безопасный аудит конфигураций (`tech`, `ssl`, `dns`, `headers`, `misconfig`) с IP-пиннингом и SNI. |
-| `testssl` | `testssl(target="host", port=443)` | `testssl_status(args=["<uuid>"])` | Глубокий аудит TLS/SSL (протоколы, шифры, уязвимости). |
+| `subfinder` | `subfinder(args=["domain.com"])` | `subfinder_status(args=["<uuid>"])` | Пассивное перечисление поддоменов (`subfinder` + `findomain`), `-duc` — авто-обновление движков отключено. |
+| `nuclei_audit` | `nuclei_audit(args=["url", "tech,ssl,headers"])` | `nuclei_status(args=["<uuid>"])` | Безопасный аудит конфигураций (`tech`, `ssl`, `dns`, `headers`, `misconfig`) с IP-пиннингом и SNI. Шаблоны только из офлайн-набора `/opt/tools/nuclei-templates` (`-t`, `-duc`, `-ni`, изолированный `-project-path`); при отсутствии каталога — `status: error` до запуска воркера. |
+| `testssl` | `testssl(target="host", port=443)` | `testssl_status(args=["<uuid>"])` | Глубокий аудит TLS/SSL (протоколы, шифры, уязвимости). Требует `hexdump` в образе — иначе `status: error` до запуска воркера. |
 | `gobuster` | `gobuster(args=["dir\|dns\|vhost", "target", ...])` | `gobuster_status(args=["<uuid>"])` | Перебор директорий (`--force`), DNS (`--check-cname`, `--wildcard`) и vhost по встроенным SecLists (`/opt/tools/wordlists/seclists`). |
-| `ffuf` | `ffuf(url="https://host/FUZZ", wordlist=None)` | `ffuf_status(args=["<uuid>"])` | Фаззинг путей/параметров с обязательным маркером `FUZZ` в URL. |
+| `ffuf` | `ffuf(url="https://host/FUZZ", wordlist=None)` | `ffuf_status(args=["<uuid>"])` | Фаззинг путей/параметров с обязательным маркером `FUZZ` в URL. `-noninteractive`; `-sni` добавляется, если `FUZZ` не в имени хоста. |
 
 ---
 

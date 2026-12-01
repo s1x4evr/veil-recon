@@ -13,7 +13,9 @@ import urllib.request
 
 from wrappers.validation import ValidationError
 
-SEARXNG_URL = "http://searxng:8080/search"
+# SC-26: endpoint comes from the environment (compose sets SEARXNG_URL); the literal is
+# only the fallback for the default docker network.
+SEARXNG_URL = os.getenv("SEARXNG_URL", "http://searxng:8080/search")
 DEFAULT_TIMEOUT = 20
 MAX_QUERY_LENGTH = 512
 MAX_RESPONSE_BYTES = 1024 * 1024  # 1 MB
@@ -96,7 +98,9 @@ def validate(args: list) -> list:
 
 
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
-    query, limit = args[0], args[1]
+    # args приходят сырыми из REST/MCP (`["query", "3"]`), поэтому нормализуем через
+    # validate: limit обязан быть int, иначе `raw_results[:limit]` падает.
+    query, limit = validate(list(args))
 
     _enforce_rate_limit()
 
@@ -122,11 +126,19 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                     "engine": item.get("engine", ""),
                 })
 
+            # SC-20: пустая выдача из-за отвалившихся движков — не «ничего не найдено».
+            dead_engines = data.get("unresponsive_engines", [])
+            status = "partial" if (not results and dead_engines) else "success"
+
             return {
-                "status": "success",
+                "status": status,
                 "query": query,
                 "count": len(results),
                 "results": results,
+                "unresponsive_engines": dead_engines,
+                **({
+                    "error": f"SearXNG engines returned no data: {dead_engines}"
+                } if status == "partial" else {}),
             }
     except Exception as exc:
         return {

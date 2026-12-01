@@ -25,11 +25,17 @@ BROWSER_API_URL = os.environ.get("BROWSER_API_URL", "http://browser:3000")
 MAX_PINNED_IPS = 8
 
 # BR-01/BR-02: аргументы Chromium передаёт scanner — browserless сам их не подставляет.
+# SC-13: к списку добавлены защиты от утечки реального IP мимо HTTP-запроса:
+#  --force-webrtc-ip-handling-policy: WebRTC ICE не отдаёт host-адреса хоста;
+#  --disable-features=AsyncDns: Chromium не резолвит цель в обход --host-resolver-rules
+#    (AsyncDNS ходит напрямую в системный DNS, а не через dnsmasq с stop-dns-rebind).
 CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
     "--no-sandbox",
     "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
+    "--force-webrtc-ip-handling-policy=default_public_interface_only",
+    "--disable-features=AsyncDns",
 )
 
 CHALLENGE_PATTERNS = [
@@ -59,9 +65,7 @@ def _host_resolver_rules(
     if not hostname or not public_ips:
         return ""
 
-    return " ".join(
-        f"MAP {hostname} {ip}" for ip in public_ips[:MAX_PINNED_IPS]
-    )
+    return " ".join(f"MAP {hostname} {ip}" for ip in public_ips[:MAX_PINNED_IPS])
 
 
 def validate(args: list) -> list:
@@ -79,9 +83,7 @@ def validate(args: list) -> list:
         host_ascii = hostname.encode("idna").decode("ascii")
         if host_ascii and host_ascii != hostname:
             new_netloc = f"{host_ascii}:{parsed.port}" if parsed.port else host_ascii
-            raw_url = urllib.parse.urlunsplit(
-                (parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment)
-            )
+            raw_url = urllib.parse.urlunsplit((parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment))
     except Exception:
         pass
 
@@ -102,9 +104,7 @@ def _extract_title(html: str) -> str:
 
 
 def _extract_trackers(html: str) -> dict:
-    ym_raw = re.findall(
-        r"(?:yaCounter|ym\(\s*|counter/|watch/)(\d{6,10})\b", html, flags=re.IGNORECASE
-    )
+    ym_raw = re.findall(r"(?:yaCounter|ym\(\s*|counter/|watch/)(\d{6,10})\b", html, flags=re.IGNORECASE)
     ga_raw = re.findall(r"\b(UA-\d+-\d+|G-[A-Z0-9]{8,12})\b", html, flags=re.IGNORECASE)
     gtm_raw = re.findall(r"\b(GTM-[A-Z0-9]{5,10})\b", html, flags=re.IGNORECASE)
 
@@ -163,6 +163,9 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         # В v2 это launch-опция, а не deprecated ?ignoreHTTPSErrors.
         "acceptInsecureCerts": True,
         "protocolTimeout": int((timeout + 5) * 1000),
+        # SC-13: `stealth` принимается внутри `launch` (content.post.query.json),
+        # а не как deprecated top-level shim-параметр ?stealth=true.
+        "stealth": True,
     }
 
     payload: dict = {
@@ -180,8 +183,13 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "timeout": 5000,
         }
 
+    # SC-13: `launch` и `blockAds` — query-параметры v2 (см. content.post.query.json);
+    # DEFAULT_BLOCK_ADS/DEFAULT_STEALTH в образе игнорируются (BR-01/BR-02).
     query = urllib.parse.urlencode(
-        {"launch": json.dumps(launch, separators=(",", ":"))}
+        {
+            "launch": json.dumps(launch, separators=(",", ":")),
+            "blockAds": "true",
+        }
     )
     endpoint = f"{BROWSER_API_URL.rstrip('/')}/content?{query}"
 
@@ -198,13 +206,30 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     try:
         with urllib.request.urlopen(req, timeout=timeout + 3) as resp:
             html = read_limited_response(resp, MAX_BROWSER_HTML_BYTES).decode("utf-8", errors="replace")
+
+            # SC-20 analogue: browserless always answers 200 even when the target
+            # returned 4xx/5xx — the real status is in the `X-Response-Code` header.
+            raw_status = resp.headers.get("X-Response-Code")
+            target_status: int | None
+            try:
+                target_status = int(raw_status) if raw_status is not None else None
+            except ValueError:
+                target_status = None
+
             title = _extract_title(html)
             is_challenge = _detect_challenge(html, title)
             trackers = _extract_trackers(html)
             text_preview = _strip_html(html)
 
-            return {
-                "status": "blocked" if is_challenge else "success",
+            if is_challenge:
+                overall = "blocked"
+            elif target_status is not None and target_status >= 400:
+                overall = "error"
+            else:
+                overall = "success"
+
+            result = {
+                "status": overall,
                 "challenge_detected": is_challenge,
                 "url": url,
                 "pinned_ip": public_ips[0],
@@ -212,11 +237,15 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "pinning_applied": pinning_applied,
                 "host_resolver_rules": resolver_rules or None,
                 "tls_verification": "disabled",
+                "http_status": target_status,
                 "title": title,
                 "trackers": trackers,
                 "text_content": text_preview,
                 "html_length": len(html),
             }
+            if overall == "error":
+                result["error"] = f"Target responded HTTP {target_status}"
+            return result
 
     except urllib.error.HTTPError as exc:
         body = exc.read(1024).decode("utf-8", errors="replace")

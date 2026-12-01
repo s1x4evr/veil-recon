@@ -27,9 +27,7 @@ def validate(args: list) -> list:
     resolved = resolve_all(domain)
     for addr in resolved:
         if not is_public(addr):
-            raise ValidationError(
-                f"Domain resolves to a non-public IP address: {addr.compressed}"
-            )
+            raise ValidationError(f"Domain resolves to a non-public IP address: {addr.compressed}")
 
     return [domain]
 
@@ -54,6 +52,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "-silent",
         "-json",
         "-recon",
+        "-duc",
         "-a",
         "-aaaa",
         "-cname",

@@ -15,9 +15,13 @@ import urllib.parse
 import urllib.request
 
 from wrappers.common import read_limited_response
+from wrappers.quotas import check_and_deduct, refund
 from wrappers.validation import ValidationError, parse_literal, validate_ip_literal
 
 DEFAULT_TIMEOUT = 15
+
+# SC-15: one quota credit per upstream abuse.ch call (threatfox/urlhaus/malwarebazaar).
+QUOTA_SERVICE = "abuse_ch"
 
 THREATFOX_API = "https://threatfox-api.abuse.ch/api/v1/"
 URLHAUS_API = "https://urlhaus-api.abuse.ch/v1/"
@@ -207,7 +211,26 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     run_tf = (service in ("auto", "threatfox")) and ioc_type in ("hash", "ip", "domain")
     run_uh = (service in ("auto", "urlhaus")) and ioc_type in ("url", "ip", "domain")
 
-    planned_calls = max(1, int(run_mb) + int(run_tf) + int(run_uh))
+    planned_calls = int(run_mb) + int(run_tf) + int(run_uh)
+    if planned_calls == 0:
+        return {
+            "status": "error",
+            "indicator": indicator,
+            "type": ioc_type,
+            "error": f"No compatible abuse.ch service selected for type '{ioc_type}'",
+        }
+
+    # SC-15: reserve one credit per planned upstream call, refund the ones that fail.
+    allowed, quota_info = check_and_deduct(QUOTA_SERVICE, cost=planned_calls)
+    if not allowed:
+        return {
+            "status": "rejected",
+            "indicator": indicator,
+            "type": ioc_type,
+            "error": "abuse.ch daily query limit exhausted.",
+            "quota_info": quota_info,
+        }
+
     per_call_timeout = max(3, int(timeout) // planned_calls)
 
     result: dict = {
@@ -219,6 +242,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "urlhaus": None,
         "malwarebazaar": None,
         "sources_failed": [],
+        "quota_info": quota_info,
     }
 
     queried_count = 0
@@ -251,6 +275,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             result["is_malicious"] = True
 
     if queried_count == 0:
+        refund(QUOTA_SERVICE, cost=planned_calls)
         return {
             "status": "error",
             "indicator": indicator,
@@ -280,6 +305,10 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     result["tags"] = sorted(list(all_tags))[:10]
 
     failed_count = len(result["sources_failed"])
+    if failed_count:
+        # SC-15: upstream failures must not burn quota.
+        refund(QUOTA_SERVICE, cost=failed_count)
+
     if queried_count > 0 and failed_count == queried_count:
         result["status"] = "error"
         result["error"] = "All queried abuse.ch intelligence endpoints failed"

@@ -32,7 +32,21 @@ cd /usr/src/app
 if id -u blessuser >/dev/null 2>&1; then
     uid="$(id -u blessuser)"
     gid="$(id -g blessuser)"
-    echo "[browser-init] Dropping privileges to blessuser (uid=$uid gid=$gid)"
+    # BR-10: setpriv меняет uid, но НЕ трогает HOME — он остаётся /root. Chromium
+    # не может создать user-data-dir и crashpad-базу в /root и падает ещё до запуска
+    # («Failed to create headless user data directory container» /
+    # «chrome_crashpad_handler: --database is required»), из-за чего healthcheck
+    # /json/version стабильно валится. Явно ставим HOME из passwd blessuser.
+    user_home="$(getent passwd "$uid" | cut -d: -f6)"
+    if [ -z "$user_home" ]; then
+        user_home="/tmp"
+    fi
+    mkdir -p "$user_home"
+    # CAP_CHOWN в контейнере нет (cap_drop ALL), а каталог в образе уже принадлежит
+    # blessuser — поэтому chown только attempt, падать на нём нельзя (`set -e`).
+    chown "$uid:$gid" "$user_home" 2>/dev/null || true
+    export HOME="$user_home"
+    echo "[browser-init] Dropping privileges to blessuser (uid=$uid gid=$gid HOME=$HOME)"
     # BR-09: setpriv вместо `su -s /bin/bash blessuser -c "..."` — аргументы идут массивом
     # execve, PATH не подставляется вложенной оболочке (путь с пробелом не ломает команду),
     # разделитель -- обязателен. Окружение (включая PATH выше) сохраняется setpriv.

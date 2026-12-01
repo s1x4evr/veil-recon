@@ -133,7 +133,7 @@ used_sources = []
 errors = []
 
 try:
-    cmd_sub = [subfinder_bin, "-d", domain, "-silent", "-json", "-all", "-t", "20"]
+    cmd_sub = [subfinder_bin, "-d", domain, "-silent", "-json", "-all", "-t", "20", "-duc"]
     res_sub = subprocess.run(cmd_sub, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=sub_timeout)
 
     for line in res_sub.stdout.splitlines():

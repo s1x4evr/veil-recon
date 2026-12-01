@@ -155,6 +155,20 @@ def execute(args: list, timeout: int = 600) -> dict:
         target, pinned_ip, port = validate(list(args))
 
     binary = shutil.which("testssl") or "/opt/tools/bin/testssl"
+    if not os.path.isfile(binary) and not shutil.which("testssl"):
+        return {"status": "error", "error": f"testssl.sh binary not found: {binary}"}
+
+    # SC-01: testssl.sh aborts before any probe when hexdump is absent
+    # ("Fatal error: You need to install hexdump for this program to work").
+    if shutil.which("hexdump") is None:
+        return {
+            "status": "error",
+            "error": (
+                "testssl.sh needs `hexdump` (Debian package bsdextrautils) which is not "
+                "installed in this image — rebuild the scanner image"
+            ),
+            "preflight": {"hexdump": "missing"},
+        }
 
     job_id = str(uuid.uuid4())
     os.makedirs(JOBS_DIR, exist_ok=True)

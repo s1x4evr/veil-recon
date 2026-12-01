@@ -165,11 +165,33 @@ def parse_lines(output_text):
         last_flush = now
 
 
-base_cmd = [naabu_bin, "-host", pinned_ip, "-s", "c", "-json", "-silent"]
+base_cmd = [
+    naabu_bin,
+    "-host",
+    pinned_ip,
+    "-s",
+    "c",
+    "-json",
+    "-silent",
+    # SC-20: no update/version check on every scan invocation.
+    "-duc",
+]
+
+# SC-19: one rate policy for every naabu invocation (upstream default is 1000 pps,
+# which hammers the shared VPN egress and gets the tunnel rate-limited).
+DEFAULT_TCP_RATE = 500
+DEFAULT_UDP_RATE = 200
+
+
+def _rate_arg(cfg):
+    rate = int(cfg.get("rate") or DEFAULT_TCP_RATE)
+    rate = max(1, min(rate, 1000))
+    return ["-rate", str(rate)]
+
 
 try:
     if "custom_ports" in cfg:
-        cmd = list(base_cmd) + ["-p", cfg["custom_ports"]]
+        cmd = base_cmd + _rate_arg(cfg) + ["-p", cfg["custom_ports"]]
         if cfg.get("use_up", False):
             cmd.append("-uP")
         res = subprocess.run(
@@ -182,7 +204,7 @@ try:
         parse_lines(res.stdout)
 
     else:
-        cmd_tcp = list(base_cmd)
+        cmd_tcp = list(base_cmd) + _rate_arg(cfg)
         if "top_ports" in cfg:
             cmd_tcp.extend(["-top-ports", str(cfg["top_ports"])])
         elif "tcp" in cfg:
@@ -198,7 +220,7 @@ try:
         parse_lines(res_tcp.stdout)
 
         if "tcp_extra" in cfg:
-            cmd_extra = list(base_cmd) + ["-p", cfg["tcp_extra"]]
+            cmd_extra = base_cmd + _rate_arg(cfg) + ["-p", cfg["tcp_extra"]]
             res_extra = subprocess.run(
                 cmd_extra, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=remaining_budget(120)
             )
@@ -207,7 +229,9 @@ try:
 
         if "udp" in cfg:
             udp_ports = ",".join(f"u:{p}" for p in cfg["udp"].split(","))
-            cmd_udp = [naabu_bin, "-host", pinned_ip, "-p", udp_ports, "-json", "-silent"]
+            udp_rate = int(cfg.get("udp_rate") or DEFAULT_UDP_RATE)
+            udp_rate = max(1, min(udp_rate, 1000))
+            cmd_udp = base_cmd + ["-rate", str(udp_rate), "-p", udp_ports]
             if cfg.get("use_up", False):
                 cmd_udp.append("-uP")
             res_udp = subprocess.run(

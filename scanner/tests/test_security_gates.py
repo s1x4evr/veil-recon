@@ -439,18 +439,27 @@ def test_parse_and_validate_url_accepts_public_ipv4_and_ipv6():
 
 def test_httpx_katana_and_nuclei_pin_hostname_to_validated_ip():
     with patch("tools.httpx.check_target", return_value=(True, ["93.184.216.34"], "")):
-        display, probe, ports, headers = httpx.validate(["https://example.com/login", "80,443"])
+        display, probe, ports, headers, sni = httpx.validate(["https://example.com/login", "80,443"])
         assert display == "https://example.com/login"
         assert probe == "https://93.184.216.34/login"
         assert ports == "80,443"
         assert "Host: example.com" in headers
+        # SC-07: TLS ServerName must survive the IP pin.
+        assert sni == "example.com"
 
     with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")):
-        k_disp, k_pin, k_host, k_depth = katana.validate(["https://example.com/app", "2"])
+        # SC-05: https keeps the hostname (katana has no -sni), plain http is pinned.
+        k_disp, k_pin, k_host, k_depth, k_ip = katana.validate(["https://example.com/app", "2"])
         assert k_disp == "https://example.com/app"
-        assert k_pin == "https://93.184.216.34/app"
-        assert k_host == "example.com"
+        assert k_pin == "https://example.com/app"
+        assert k_host == ""
         assert k_depth == "2"
+        assert k_ip == "93.184.216.34"
+
+        h_disp, h_pin, h_host, h_depth, h_ip = katana.validate(["http://example.com/app", "2"])
+        assert h_pin == "http://93.184.216.34/app"
+        assert h_host == "example.com"
+        assert h_ip == "93.184.216.34"
 
         n_disp, n_pin, n_host, n_clean, n_tags = nuclei_audit.validate(
             ["https://example.com", "tech,ssl"]
@@ -501,14 +510,22 @@ def test_ffuf_wafw00f_and_html_artifacts_validate_and_pin():
         "wrappers.validation.check_target",
         return_value=(True, ["93.184.216.34"], ""),
     ):
-        raw_url, pinned_url, host_header, _ = ffuf.validate(["https://example.com/FUZZ"])
+        raw_url, pinned_url, host_header, _wl, sni = ffuf.validate(["https://example.com/FUZZ"])
         assert raw_url == "https://example.com/FUZZ"
         assert pinned_url == "https://93.184.216.34/FUZZ"
         assert host_header == "example.com"
+        # SC-28: ffuf supports -sni, so the pinned https target keeps a valid ServerName.
+        assert sni == "example.com"
 
+        # SC-06: https is not rewritten to an IP (wafw00f has no -sni).
         assert wafw00f.validate(["https://example.com"]) == [
             "https://example.com",
-            "https://93.184.216.34",
+            "https://example.com",
+            "",
+        ]
+        assert wafw00f.validate(["http://example.com"]) == [
+            "http://example.com",
+            "http://93.184.216.34",
             "example.com",
         ]
         assert html_artifacts.validate(["https://example.com"]) == ["https://example.com"]
@@ -522,7 +539,11 @@ def test_wafw00f_execute_uses_temp_headers_file_and_handles_timeout():
         assert "-H" in cmd
         hdr_path = cmd[cmd.index("-H") + 1]
         assert os.path.isfile(hdr_path)
-        assert Path(hdr_path).read_text(encoding="utf-8").strip() == "Host: example.com"
+        hdr_text = Path(hdr_path).read_text(encoding="utf-8")
+        # SC-27: -H replaces the built-in header set, so the full set must be written.
+        assert "Host: example.com" in hdr_text
+        assert "User-Agent: " in hdr_text
+        assert "Accept: " in hdr_text
         proc = MagicMock()
         proc.stdout = "[]"
         proc.stderr = ""
@@ -772,7 +793,10 @@ def test_paid_apis_refund_quota_on_upstream_error(tmp_path: Path, monkeypatch):
         assert quotas_snapshot[srv]["spent"] == 0
 
 
-def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip():
+def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip(tmp_path, monkeypatch):
+    monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(tmp_path / "quotas.json"))
+    monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(tmp_path / "quotas.json.lock"))
+
     with pytest.raises(ValidationError, match="does not support"):
         abuse_ch.validate(["https://example.com/payload.exe", "threatfox"])
 
@@ -780,6 +804,9 @@ def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip():
         ach_res = abuse_ch.execute(["1.1.1.1", "ip", "auto"])
         assert ach_res["status"] == "error"
         assert "threatfox" in ach_res["sources_failed"]
+
+    # SC-15: abuse.ch is quota-tracked and upstream failures are refunded.
+    assert quotas_mod.get_all_quotas()["abuse_ch"]["spent"] == 0
 
     fake_resp = MagicMock()
     fake_resp.__enter__.return_value = fake_resp
@@ -789,6 +816,9 @@ def test_false_clean_guards_in_abuse_ch_breach_check_and_bulk_ip():
         assert eb_res["status"] == "success"
         assert eb_res["breached"] is False
         assert eb_res["breach_count"] == 0
+
+    # SC-15: hibp (XposedOrNot) now consumes a quota credit.
+    assert quotas_mod.get_all_quotas()["hibp"]["spent"] == 1
 
     def fake_nested_unverified(tool, args, timeout=5, parent_tool=""):
         if tool == "abuseipdb_check":
@@ -1006,3 +1036,134 @@ def test_mcp_call_scanner_api_forwards_timeout_in_payload():
     assert captured["path"] == "/execute"
     assert captured["payload"]["timeout"] == 200
     assert captured["socket_timeout"] == 210.0
+
+def test_batch3b_httpx_and_katana_restore_sni_and_report_probe_errors():
+    captured: dict = {}
+
+    def fake_httpx_run(cmd, **kwargs):
+        captured["httpx_cmd"] = cmd
+        proc = MagicMock()
+        proc.stdout = ""
+        proc.stderr = "[ERR] Could not do a TLS handshake to host 93.184.216.34:443"
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.httpx.run", side_effect=fake_httpx_run):
+        res = httpx.execute(
+            ["https://example.com", "https://93.184.216.34", "443", ["Host: example.com"], "example.com"]
+        )
+        cmd = captured["httpx_cmd"]
+        # SC-07: SNI restored for an IP-pinned https probe.
+        assert cmd[cmd.index("-sni") + 1] == "example.com"
+        # SC-20: no update check, no colour codes.
+        assert "-duc" in cmd and "-nc" in cmd
+        # SC-20: an empty probe list with a TLS error must not look like "no web services".
+        assert res["status"] == "error"
+        assert "TLS handshake" in res["error"]
+
+    def fake_katana_run(cmd, **kwargs):
+        captured["katana_cmd"] = cmd
+        proc = MagicMock()
+        proc.stdout = json.dumps({"error": "Could not TLS handshake with example.com:443"})
+        proc.stderr = ""
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.katana.subprocess.run", side_effect=fake_katana_run):
+        k_res = katana.execute(["https://example.com/app", "https://example.com/app", "", "2", "93.184.216.34"])
+        k_cmd = captured["katana_cmd"]
+        # SC-05: https keeps the hostname (katana has no -sni) and never crawls private IPs.
+        assert k_cmd[k_cmd.index("-u") + 1] == "https://example.com/app"
+        assert k_cmd[k_cmd.index("-e") + 1] == "private-ips"
+        assert k_res["status"] == "error"
+        assert "TLS handshake" in k_res["error"]
+
+
+def test_batch3b_wafw00f_headers_and_down_site_detection():
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        hdr_path = cmd[cmd.index("-H") + 1]
+        captured["headers"] = Path(hdr_path).read_text(encoding="utf-8")
+        proc = MagicMock()
+        proc.stdout = ""
+        proc.stderr = "ERROR:wafw00f:Site example.com appears to be down"
+        proc.returncode = 0
+        return proc
+
+    with patch("tools.wafw00f.run", side_effect=fake_run):
+        res = wafw00f.execute(["http://example.com", "http://93.184.216.34", "example.com"])
+        hdr_text = captured["headers"]
+        # SC-27: -H replaces wafw00f's built-in headers, so the full set is written.
+        assert "User-Agent: " in hdr_text and "Host: example.com" in hdr_text
+        # SC-20: "site is down" is an error, not "no WAF detected".
+        assert res["status"] == "error"
+        assert "appears to be down" in res["error"]
+
+
+def test_batch3b_nuclei_template_preflight_and_naabu_flags(tmp_path, monkeypatch):
+    # SC-02: nuclei without the offline template set must fail before spawning a worker.
+    monkeypatch.setattr(nuclei_audit, "NUCLEI_TEMPLATES_DIR", str(tmp_path / "missing-templates"))
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")):
+        res = nuclei_audit.execute(["https://example.com", "tech"])
+    assert res["status"] == "error"
+    assert "template directory" in res["error"]
+
+    # SC-19/SC-20: every naabu invocation is rate-limited and skips the update check.
+    assert "-duc" in naabu.WORKER_TEMPLATE
+    assert '"-rate"' in naabu.WORKER_TEMPLATE
+
+
+def test_batch3b_curl_size_cap_and_browser_launch_contract(monkeypatch):
+    captured: dict = {}
+
+    def fake_curl_run(cmd, **kwargs):
+        captured["curl_cmd"] = cmd
+        proc = MagicMock()
+        proc.stdout = "x" * 10
+        proc.stderr = ""
+        proc.returncode = 0
+        return proc
+
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
+            patch("tools.curl.run", side_effect=fake_curl_run):
+        curl_res = curl.execute(("https://example.com/", False, []))
+        assert "--max-filesize" in captured["curl_cmd"]
+        assert curl_res["truncated"] is False
+
+    class FakeResp:
+        headers = {"X-Response-Code": "404"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return b"<html><title>Not Found</title></html>"
+
+    def fake_urlopen(req, timeout=None):
+        captured["browser_url"] = req.full_url
+        return FakeResp()
+
+    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
+            patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        b_res = browser.execute(["https://example.com/missing"])
+        url = captured["browser_url"]
+        # SC-13: supported v2 contract — blockAds as query param, stealth inside launch.
+        assert "blockAds=true" in url
+        from urllib.parse import parse_qs, urlparse
+
+        query = parse_qs(urlparse(url).query)
+        assert query.get("blockAds") == ["true"]
+        launch = json.loads(query["launch"][0])
+        assert launch.get("stealth") is True
+        args_blob = " ".join(launch.get("args", []))
+        assert "--force-webrtc-ip-handling-policy" in args_blob
+        assert "AsyncDns" in args_blob
+        assert "--host-resolver-rules=MAP example.com 93.184.216.34" in args_blob
+        # SC-20 analogue: browserless answers 200 even when the target 404s.
+        assert b_res["http_status"] == 404
+        assert b_res["status"] == "error"

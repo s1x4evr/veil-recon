@@ -19,6 +19,16 @@ from wrappers.validation import ValidationError, parse_and_validate_url, parse_l
 
 JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
 
+# SC-02: nuclei ships without templates in this image; without an explicit `-t` every
+# run dies with `[FTL] Could not run nuclei: no templates provided for scan`.
+NUCLEI_TEMPLATES_DIR = "/opt/tools/nuclei-templates"
+
+# nuclei keeps a dedup/project file; keep it out of jobs/ (the retention sweep deletes
+# stale *.json there) and out of $HOME (the worker runs with HOME=/home/scanner).
+NUCLEI_PROJECT_DIR = os.path.join(
+    os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "nuclei-projects"
+)
+
 ALLOWED_TAGS = {"tech", "ssl", "dns", "headers", "misconfig"}
 
 DEFAULT_TIMEOUT = 300
@@ -41,6 +51,8 @@ host_header = cfg.get("host_header")
 sni_host = cfg.get("sni_host")
 tag_filter = cfg["tag_filter"]
 worker_timeout = int(cfg["worker_timeout"])
+templates_dir = cfg["templates_dir"]
+project_dir = cfg["project_dir"]
 
 start_time = time.time()
 
@@ -84,6 +96,12 @@ cmd = [
     "-u", pinned_url,
     "-json-export", out_file,
     "-silent",
+    # SC-02: offline template set (see Dockerfile pinning).
+    "-t", templates_dir,
+    # SC-20: no update check; `-ni` keeps nuclei from probing for a TTY.
+    "-duc",
+    "-ni",
+    "-project-path", project_dir,
     "-tags", tag_filter,
     "-severity", "info,low",
     "-exclude-tags", "cve,rce,sqli,xss,lfi,ssrf,fuzz,dos,default-login",
@@ -174,6 +192,13 @@ def _find_nuclei() -> str:
     return shutil.which("nuclei") or "/opt/tools/bin/nuclei"
 
 
+def _templates_missing() -> bool:
+    """SC-02 preflight: True when the offline template set is unavailable."""
+    return not os.path.isdir(NUCLEI_TEMPLATES_DIR) or not any(
+        os.scandir(NUCLEI_TEMPLATES_DIR)
+    )
+
+
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     if len(args) == 5:
         display_url, pinned_url, host_header, clean_host, tag_filter = args
@@ -186,6 +211,17 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     if not os.path.isfile(nuclei_bin):
         return {"status": "error", "error": f"nuclei binary not found: {nuclei_bin}"}
 
+    if _templates_missing():
+        return {
+            "status": "error",
+            "error": (
+                f"nuclei template directory is missing or empty: {NUCLEI_TEMPLATES_DIR} "
+                "(rebuild the scanner image; nuclei would fail with "
+                "'no templates provided for scan')"
+            ),
+            "preflight": {"nuclei_templates": NUCLEI_TEMPLATES_DIR, "present": False},
+        }
+
     try:
         policy_cfg = check_tool("nuclei_audit")
         worker_timeout = int(policy_cfg.get("max_timeout", max(timeout, DEFAULT_TIMEOUT)))
@@ -195,6 +231,14 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     job_id = str(uuid.uuid4())
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
     out_file = os.path.join(JOBS_DIR, f"{job_id}.out")
+    project_dir = os.path.join(NUCLEI_PROJECT_DIR, job_id)
+    try:
+        os.makedirs(project_dir, mode=0o775, exist_ok=True)
+    except OSError as exc:
+        return {
+            "status": "error",
+            "error": f"Cannot create nuclei project directory {project_dir}: {exc}",
+        }
 
     sni_host = clean_host if parse_literal(clean_host) is None else None
 
@@ -225,6 +269,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "sni_host": sni_host,
         "tag_filter": tag_filter,
         "worker_timeout": worker_timeout,
+        "templates_dir": NUCLEI_TEMPLATES_DIR,
+        "project_dir": project_dir,
     }
 
     worker_script = WORKER_TEMPLATE.replace("__CFG_JSON__", repr(json.dumps(cfg)))

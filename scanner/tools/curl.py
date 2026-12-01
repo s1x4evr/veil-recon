@@ -15,6 +15,10 @@ from wrappers.validation import (
 MAX_HEADER_LENGTH = 1024
 MAX_HEADERS_COUNT = 10
 
+# CU-01: bound the response body twice — curl refuses oversized transfers, and the
+# wrapper never returns more than this many bytes to the caller/API layer.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
 HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
 
 DISALLOWED_HEADERS = {
@@ -116,14 +120,21 @@ def execute(
 
     command = [
         "curl",
-        "--config", "/dev/null",
+        "--config",
+        "/dev/null",
         "--fail",
         "--silent",
         "--show-error",
-        "--max-redirs", "0",
-        "--proto", "=http,https",
-        "--proto-redir", "=http,https",
-        "--max-time", str(timeout),
+        "--max-redirs",
+        "0",
+        "--max-filesize",
+        str(MAX_RESPONSE_BYTES),
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-time",
+        str(timeout),
     ]
 
     if is_head:
@@ -154,8 +165,20 @@ def execute(
         check=False,
     )
 
-    return {
+    stdout = result.stdout or ""
+    truncated = len(stdout) > MAX_RESPONSE_BYTES
+    if truncated:
+        stdout = stdout[:MAX_RESPONSE_BYTES]
+
+    payload: dict[str, str | int | bool] = {
         "returncode": result.returncode,
-        "stdout": result.stdout,
+        "stdout": stdout,
         "stderr": result.stderr,
+        "truncated": truncated,
     }
+
+    # CU-02: `--fail` swallows the body, so an empty stdout must not look like "no content".
+    if result.returncode != 0:
+        payload["error"] = (result.stderr or "").strip() or f"curl exited with code {result.returncode}"
+
+    return payload

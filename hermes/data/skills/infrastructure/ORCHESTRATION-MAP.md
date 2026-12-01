@@ -143,6 +143,10 @@
 - `PARTIAL` — инструмент вернул незавершённый результат (`nuclei_audit` → `status: "partial"` при `worker_timeout`, paywall, таймаут источника в `enrich_*`); находки из такого прогона перепроверяются точечно, непокрытый объём указывается явно;
 - `NOT TESTABLE` — закрытый контур, отсутствие слоя в захвате (PCAP/UDP) или ≥3 однотипных ошибки инструмента на одной цели.
 
+**Контракт «пусто ≠ чисто» (Batch 3B).** Инструменты различают пустой результат и сбой зонда: `httpx` (`status: error` + `errors` при ошибке TLS/пробса), `katana` (JSONL-запись с полем `error` → `errors`), `wafw00f` (`Site … appears to be down` → `status: error`), `web_search` (`status: partial` + `unresponsive_engines`), `nuclei_audit`/`testssl` (preflight-ошибка шаблонов/`hexdump` до запуска воркера). Пустой вывод без полей ошибки трактуется как `UNVERIFIED`, а не как отсутствие находок.
+
+**Пиннинг и SNI (Batch 3B).** `httpx`, `ffuf`, `nuclei_audit` пиннят цель IP и сохраняют TLS ServerName (`-sni`); `katana` и `wafw00f` флага `-sni` не имеют, поэтому https-цель остаётся по имени хоста (валидация и пиннинг выполнены на шаге `check_target`), а IP-подстановка применяется только к `http`. `browser_fetch` пиннит через `--host-resolver-rules=MAP <host> <ip>` и отдаёт реальный код цели в `http_status` (заголовок Browserless `X-Response-Code`).
+
 ### 5.3 Маппинг словарей скиллов
 
 Триада (`network-surface-recon` §5, `recon-triage` §5, `security-reporting` §3 п.2) унифицирована на полный набор из **8 статусов**; `security-audit` использует компактный словарь проверки защитных контролей:

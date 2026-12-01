@@ -16,9 +16,20 @@ KATANA_BIN = shutil.which("katana") or "/usr/local/bin/katana"
 
 
 def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
+    """SC-05: rewrite only plain-HTTP URLs to the validated IP.
+
+    For https the hostname must stay in the URL: replacing it with an IP literal breaks
+    the TLS ServerName (katana has no `-sni` flag), so the origin either rejects the
+    request or answers with a default vhost, and the crawl silently returns nothing.
+    HTTPS crawls keep the hostname and rely on the pre-execution SSRF validation plus
+    `-e private-ips` and the gateway dnsmasq (`stop-dns-rebind`, `bogus-priv`).
+    """
     parsed = urllib.parse.urlsplit(raw_url)
     hostname = parsed.hostname or ""
     if parse_literal(hostname) is not None:
+        return raw_url, None
+
+    if parsed.scheme == "https":
         return raw_url, None
 
     ip_obj = ipaddress.ip_address(pinned_ip)
@@ -31,6 +42,7 @@ def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
 
 
 def validate(args: list) -> list:
+    """Return [display_url, probe_url, host_header, depth, pinned_ip]."""
     if not isinstance(args, list) or len(args) < 1:
         raise ValidationError("Usage: katana <url_or_domain> [depth]")
 
@@ -55,14 +67,14 @@ def validate(args: list) -> list:
         except ValueError as exc:
             raise ValidationError("Depth parameter must be an integer") from exc
 
-    return [norm_url, pinned_url, host_header or "", str(depth)]
+    return [norm_url, pinned_url, host_header or "", str(depth), public_ips[0]]
 
 
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
-    if len(args) == 4:
-        display_url, pinned_url, host_header, depth_str = args
+    if len(args) == 5:
+        display_url, pinned_url, host_header, depth_str, pinned_ip = args
     else:
-        display_url, pinned_url, host_header, depth_str = validate(list(args))
+        display_url, pinned_url, host_header, depth_str, pinned_ip = validate(list(args))
 
     if not shutil.which("katana") and not shutil.which(KATANA_BIN):
         return {
@@ -89,6 +101,9 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "-jsonl",
         "-no-color",
         "-disable-update-check",
+        # SC-05: never crawl private/loopback neighbours (covers the unpinned https path).
+        "-e",
+        "private-ips",
     ]
     if host_header:
         cmd.extend(["-H", f"Host: {host_header}"])
@@ -103,41 +118,66 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         )
 
         endpoints: list[dict] = []
+        crawl_errors: list[str] = []
         for line in proc.stdout.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 record = json.loads(line)
-                request_info = record.get("request", {})
-                response_info = record.get("response", {})
-                endpoints.append(
-                    {
-                        "endpoint": request_info.get("endpoint") or record.get("endpoint"),
-                        "method": request_info.get("method", "GET"),
-                        "status_code": response_info.get("status_code"),
-                    }
-                )
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(record, dict):
+                continue
+
+            # SC-20: katana reports per-target failures as JSONL records with `error`.
+            if record.get("error"):
+                crawl_errors.append(str(record["error"]))
+                continue
+
+            request_info = record.get("request", {})
+            response_info = record.get("response", {})
+            endpoints.append(
+                {
+                    "endpoint": request_info.get("endpoint") or record.get("endpoint") or record.get("url"),
+                    "method": request_info.get("method") or record.get("method") or "GET",
+                    "status_code": response_info.get("status_code") or record.get("status_code"),
+                }
+            )
+
         unique_endpoints = {item["endpoint"]: item for item in endpoints if item.get("endpoint")}
 
-        if proc.returncode != 0 and not unique_endpoints:
-            err_msg = (proc.stderr or "").strip()[-1000:] or f"katana exited with code {proc.returncode}"
+        stderr_text = (proc.stderr or "").strip()
+        notable_stderr = [
+            ln.strip()
+            for ln in stderr_text.splitlines()
+            if ln.strip() and ("rror" in ln or "ailed" in ln or "imeout" in ln)
+        ]
+
+        if not unique_endpoints and (proc.returncode != 0 or crawl_errors or notable_stderr):
+            err_msg = (
+                "; ".join(crawl_errors[:3])
+                or "; ".join(notable_stderr[:3])
+                or stderr_text[-1000:]
+                or f"katana exited with code {proc.returncode}"
+            )
             return {
                 "status": "error",
                 "target": display_url,
                 "returncode": proc.returncode,
-                "error": err_msg,
+                "errors": crawl_errors[:10],
+                "error": err_msg[-1000:],
             }
 
         return {
             "status": "success",
             "target": display_url,
             "depth": int(depth_str),
+            "pinned_ip": pinned_ip,
             "count": len(unique_endpoints),
             "endpoints": list(unique_endpoints.values())[:150],
+            "errors": crawl_errors[:10],
         }
 
     except subprocess.TimeoutExpired:

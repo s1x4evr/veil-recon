@@ -9,11 +9,20 @@ import os
 import re
 import time
 
+from tools.nuclei_audit import NUCLEI_TEMPLATES_DIR
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
 from wrappers.validation import ValidationError
 
 JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
+
+
+def _templates_present() -> bool:
+    """SC-02 preflight: nuclei without templates always fails with 'no templates provided'."""
+    try:
+        return os.path.isdir(NUCLEI_TEMPLATES_DIR) and any(os.scandir(NUCLEI_TEMPLATES_DIR))
+    except OSError:
+        return False
 
 UUID_RE = re.compile(
     r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
@@ -153,7 +162,7 @@ def execute(args: list, timeout: int = 10) -> dict:
         if elapsed is None and job.get("end_time") and job.get("start_time"):
             elapsed = round(job["end_time"] - job["start_time"], 2)
 
-        return {
+        payload = {
             "status": status,
             "complete": status == "finished" and not job.get("recovered", False),
             "recovered": bool(job.get("recovered", False)),
@@ -165,6 +174,15 @@ def execute(args: list, timeout: int = 10) -> dict:
             "elapsed_seconds": elapsed,
             "error": job.get("error"),
         }
+
+        if status == "error" and not _templates_present():
+            payload["preflight"] = {"nuclei_templates": NUCLEI_TEMPLATES_DIR, "present": False}
+            payload["error"] = (
+                f"{(job.get('error') or '').strip()} | template directory "
+                f"{NUCLEI_TEMPLATES_DIR} is missing or empty (SC-02)"
+            ).strip()
+
+        return payload
 
     worker_pid = job.get("worker_pid")
     if worker_pid is None and status in ("queued", "starting", "running"):
@@ -198,8 +216,7 @@ def execute(args: list, timeout: int = 10) -> dict:
         recovery_error = str(exc)
     else:
         recovery_error = (
-            job.get("error")
-            or "Worker exited without finalizing; partial results recovered from output file."
+            job.get("error") or "Worker exited without finalizing; partial results recovered from output file."
         )
 
     final_status = "partial" if findings else "error"

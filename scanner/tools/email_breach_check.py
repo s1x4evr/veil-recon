@@ -10,10 +10,14 @@ import urllib.parse
 import urllib.request
 
 from wrappers.common import read_limited_response
+from wrappers.quotas import check_and_deduct, refund
 from wrappers.validation import ValidationError
 
 DEFAULT_TIMEOUT = 10
 EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
+
+# SC-15: XposedOrNot (HIBP-style) lookups were the last unthrottled external API.
+QUOTA_SERVICE = "hibp"
 
 
 def validate(args: list) -> list:
@@ -29,6 +33,16 @@ def validate(args: list) -> list:
 
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     email = args[0]
+
+    allowed, quota_info = check_and_deduct(QUOTA_SERVICE, cost=1)
+    if not allowed:
+        return {
+            "status": "rejected",
+            "email": email,
+            "error": "XposedOrNot daily query limit exhausted.",
+            "quota_info": quota_info,
+        }
+
     encoded_email = urllib.parse.quote(email, safe="")
     url = f"https://api.xposedornot.com/v1/check-email/{encoded_email}"
 
@@ -57,6 +71,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "breach_count": len(breach_list),
                 "breaches": breach_list,
                 "source": "XposedOrNot",
+                "quota_info": quota_info,
             }
 
     except urllib.error.HTTPError as exc:
@@ -70,11 +85,14 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "source": "XposedOrNot",
             }
         if exc.code == 429:
+            refund(QUOTA_SERVICE, cost=1)
             return {
                 "status": "error",
                 "error": "Rate limit exceeded on XposedOrNot API. Please wait a minute.",
             }
+        refund(QUOTA_SERVICE, cost=1)
         return {"status": "error", "error": f"HTTP {exc.code}: {exc.reason}"}
 
     except Exception as exc:
+        refund(QUOTA_SERVICE, cost=1)
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}

@@ -497,3 +497,169 @@ argument-contracts-and-pitfalls.md, mcp-tool-boundary-audit.md}, recon-triage/re
 `docker ps` пуст — как и до работ. Посадочные секреты и тестовые репозитории существовали только
 внутри пробных контейнеров (`/opt/data/uploads/b3probe` на ephemeral-слое) и в `reports/` не попали.
 
+
+---
+
+# FIX_LOG — Batch 3B (scanner: флаги инструментов, SNI/пиннинг, «пусто ≠ чисто», квоты)
+
+Дата: 2026-12-01. Основание: `reports/CODE_REVIEW_SCANNER.md` (SC-02, SC-05, SC-07, SC-13, SC-14,
+SC-15, SC-19, SC-20, SC-21, SC-22, SC-26, SC-27) + хвосты Batch 3A (§4 п.1, п.4).
+
+## 1. Итог
+
+Batch 3B закрыт по всем пунктам плана. Изменено 18 файлов (16 в `scanner/`, `browser/entrypoint.sh`,
+плюс синхронизация каталога инструментов и `ORCHESTRATION-MAP.md`). Байпасы `SKIP_VPN_ROUTE_CHECK` /
+`SKIP_VPN_TOKEN_CHECK` сохранены (SC-16 — вне батча, как согласовано).
+
+| Область | Файлы | Статус |
+|---|---|---|
+| SNI + пиннинг веб-зондов | `tools/httpx.py`, `tools/katana.py`, `tools/wafw00f.py`, `tools/ffuf.py` | готово, проверено живыми пробами |
+| Флаги и лимиты сканеров | `tools/naabu.py`, `tools/nuclei_audit.py`, `tools/nuclei_status.py`, `tools/subfinder.py`, `tools/dnsx.py`, `tools/testssl.py`, `tools/curl.py` | готово |
+| «Пустой вывод ≠ чисто» | `tools/httpx.py`, `tools/katana.py`, `tools/wafw00f.py`, `tools/web_search.py` | готово |
+| Квоты для внешних API | `tools/abuse_ch.py`, `tools/email_breach_check.py`, `wrappers/quotas.py` | готово |
+| Контракт `browser_fetch` | `tools/browser.py`, `browser/entrypoint.sh` | готово, проверено на живом `browser` |
+| Конфиг | `hermes/data/config.yaml` (`vulscan` из списка гейтированных) | готово |
+| Документация (invariant №1) | `scanner-tool-catalog.md`, `ORCHESTRATION-MAP.md` | готово |
+| Тесты | `tests/test_security_gates.py` | 55 passed (было 51) |
+
+## 2. Что изменено по существу
+
+### 2.1 SNI и пиннинг (SC-05, SC-07, SC-21)
+- **`httpx`** (`tools/httpx.py`): `validate()` возвращает 5-й элемент `sni_host`; при https-цели,
+  прилепленной к IP, `execute()` добавляет `-sni <hostname>`. Без этого TLS ServerName терялся,
+  SNI-зависимый origin ронял handshake, а httpx отдавал пустой список пробсов.
+- **`katana`** (`tools/katana.py`): у katana **нет** `-sni`, поэтому https-цель больше не переписывается
+  на IP-литерал (остаётся имя хоста, валидация SSRF выполняется до запуска); IP-подстановка + `-H Host:`
+  применяются только к `http`. Добавлен `-e private-ips` — краулер не обходит приватных соседей
+  (закрывает разрыв на непиннуемом https-пути).
+- **`wafw00f`** (`tools/wafw00f.py`): та же логика — https остаётся по имени хоста. Ключевая находка:
+  `wafw00f/lib/evillib.py` делает `if head: self.headers = head`, то есть `-H <file>` **заменяет**
+  встроенный набор заголовков, а не дополняет. Поэтому во временный файл теперь пишется полный
+  дефолтный набор (+ `Host:`), иначе пиннованный проб уходил с python-requests дефолтами и WAF не
+  детектировался.
+- **`ffuf`** (`tools/ffuf.py`): `-sni` добавляется только если `FUZZ` не в имени хоста (иначе ffuf
+  отказывается: `-sni ... does not support FUZZ keyword`).
+
+### 2.2 Пустой результат против ошибки зонда (SC-20)
+- **`httpx`**: `_classify_empty_result(returncode, probe_errors, stderr)`; ошибки берутся из поля `error`
+  JSONL-записей. При пустом выводе и объяснимой причине ответ — `status: error` + `errors[]`,
+  а не «веб-сервисов не найдено».
+- **`katana`**: JSONL-записи с полем `error` собираются в `errors[]`; при ноль эндпоинтов и наличии
+  ошибок → `status: error` с текстом первой ошибки.
+- **`wafw00f`**: разбор stderr, строка `Site … appears to be down` → `status: error` (раньше — «WAF не
+  обнаружен», что читалось как «WAF нет»).
+- **`web_search`**: пустая выдача при отвалившихся движках SearXNG → `status: partial` +
+  `unresponsive_engines` (раньше — `success`, `count: 0`).
+
+### 2.3 Флаги, шаблоны, лимиты (SC-02, SC-14, SC-19, SC-22)
+- **`nuclei_audit` / `nuclei_status`**: `-t /opt/tools/nuclei-templates` (в образе шаблонов нет —
+  каждый прогон падал с `[FTL] Could not run nuclei: no templates provided for scan`), `-duc`, `-ni`,
+  изолированный `-project-path`; preflight-проверка каталога шаблонов до запуска воркера →
+  `status: error` вместо мёртвого задания.
+- **`naabu`**: единый `base_cmd` для всех режимов (TCP/UDP/кастомные порты), ограничитель скорости
+  `-rate` (по умолчанию TCP `500` pps, UDP `200`, потолок `1000`) — апстрим-дефолт `1000` pps
+  сажал общий VPN-egress; `-duc`.
+- **`curl`**: `--config /dev/null` (исключает `~/.curlrc`), `--proto =http,https`,
+  `--proto-redir =http,https`, `--max-filesize 2 MiB` + вторичное ограничение на чтении stdout с
+  флагом `truncated`.
+- **`subfinder`, `dnsx`**: `-duc` — никаких сетевых проверок обновлений на каждый вызов.
+- **`testssl`**: preflight-проверка наличия `hexdump` (без него testssl.sh молча обрывается на
+  середине отчёта) → `status: error` до запуска воркера.
+
+### 2.4 Квоты внешних API (SC-15)
+- `wrappers/quotas.py`: добавлены `abuse_ch` (`200/сут`, мин. интервал `0.5 с`) и `hibp`
+  (`100/сут`, `1.0 с`).
+- `tools/abuse_ch.py`: `check_and_deduct()` до запроса и `refund()` при ошибке апстрима (один индикатор
+  — до трёх обращений к ThreatFox/URLhaus/MalwareBazaar).
+- `tools/email_breach_check.py`: то же для XposedOrNot (`hibp`).
+- Следствие: `api_limits` теперь показывает остаток по этим двум сервисам.
+
+### 2.5 `browser_fetch` (BR-03, SC-13 + хвост Batch 3A §4 п.4)
+- Пиннинг через `--host-resolver-rules=MAP <host> <ip>` (заголовок `Host` через
+  `setExtraHTTPHeaders` в Chromium запрещён), плюс `--force-webrtc-ip-handling-policy=
+  default_public_interface_only` и `--disable-features=AsyncDns` — иначе Chromium резолвит цель в обход
+  правил и DNS-rebinding возвращается.
+- `stealth` передаётся внутри `launch` (v2-контракт `content.post.query.json`), `blockAds=true` —
+  query-параметром; deprecated top-level шимы убраны.
+- Реальный код ответа цели берётся из заголовка Browserless `X-Response-Code` → поле `http_status`;
+  `4xx/5xx` → `status: error` (закрывает «404 выглядит как success»).
+- `browser/entrypoint.sh`: явный `HOME=/home/blessuser` перед `setpriv` — без этого Chromium умирал на
+  crashpad/`--user-data-dir`, так как `setpriv` не обновляет `HOME` (остался `/root`).
+
+### 2.6 Прочее (SC-26, найденный баг)
+- `tools/web_search.py`: `SEARXNG_URL` из окружения (в compose уже задан `http://searxng:8080/search`),
+  литерал остался только фолбэком.
+- **Попутный баг:** `web_search.execute()` брал `args[1]` сырым, и при вызове через REST со строковым
+  `max_results` падал на срезе (`slice indices must be integers`). Теперь `execute()` нормализует
+  аргументы через `validate()`.
+
+### 2.7 Документация (hard invariant №1)
+- `scanner-tool-catalog.md`: обновлены 15 строк (`httpx`, `katana`, `wafw00f`, `browser_fetch`, `curl`,
+  `ffuf`, `naabu`, `nuclei_audit`, `testssl`, `subfinder`, `dnsx`, `web_search`, `abuse_ch`,
+  `email_breach_check`, `api_limits`) — новые флаги, `errors`/`status: partial`, `http_status`, квоты.
+- `ORCHESTRATION-MAP.md` §5.2: добавлены два контракта — «пусто ≠ чисто» (какие инструменты отдают
+  `error`/`partial` и когда вывод трактуется как `UNVERIFIED`) и «пиннинг и SNI» (чем отличаются
+  `httpx`/`ffuf`/`nuclei_audit` от `katana`/`wafw00f`/`browser_fetch`).
+
+## 3. Проверки (Definition of Done)
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Линтер | `ruff check scanner/` | **All checks passed!** |
+| Типы | `pyright tools wrappers scanner_mcp api` (pyright 1.1.414) | **0 errors** |
+| Shell | `shellcheck -S style scanner/start-scanner.sh browser/entrypoint.sh bootstrap-networks.sh` | чисто |
+| YAML | `yamllint -c .yamllint scanner/configs/ hermes/data/config.yaml */docker-compose.yml` | 0 errors; 9 `line-length` в `hermes/data/config.yaml` — столько же в HEAD (new: 0) |
+| Тесты | `docker exec scanner /opt/venv/bin/python3 -m pytest /opt/scanner/tests/test_security_gates.py -q` | **55 passed in 1.00s** (было 51) |
+| Самодостаточность коммита | `git worktree add /tmp/b3bcheck HEAD` + только файлы Batch 3B → `pytest` в контейнере | **55 passed**, `ruff` OK, `pyright` 0 errors |
+| Контракт MCP | `ast`-подсчёт `@mcp.tool()` | **70** |
+| httpx: ошибка зонда | `httpx.execute(validate(["http://127.0.0.1:8098/"]))` (закрытый порт) | `status: error`, `error: httpx probe failed: 8098 chain="connection refused"`, `errors: ["8098 chain=\"connection refused\""]` |
+| httpx: рабочий зонд | тот же путь на `:8099` | `status: success`, `errors: []` |
+| katana: ошибка зонда | `:8098` | `status: error`, `errors: ["Get \"http://127.0.0.1:8098/\": cause=\"port closed or filtered\" …"]` |
+| katana: рабочий краулинг | `:8099`, depth 1 | `status: success`, `count: 1`, `errors: []` |
+| wafw00f | `:8099` | `status: success`, `wafs: [{"detected": false, "firewall": "None", …}]` (полный набор заголовков из temp-файла принят) |
+| curl | `:8099` | `status: success`, `truncated: false` |
+| browser_fetch: пиннинг + статус | `browser.execute(["http://searxng.local:8080/"])` (валидация подменена, `MAP searxng.local 172.30.0.4`) | `status: success`, `pinning_applied: true`, `host_resolver_rules: "MAP searxng.local 172.30.0.4"`, `http_status: 200`, `title: "Hermes SearXNG"` |
+| browser_fetch: 404 цели | `…/does-not-exist-3b` | `status: error`, `http_status: 404`, `error: "Target responded HTTP 404"` |
+| browser_fetch: контракт launch | `stealth` в `launch`, `?blockAds=true` | нет `400 Couldn't parse JSON body` (дефолтный вызов проходил) |
+| web_search | `web_search.execute(["example domain", "3"])` | `status: partial`, `count: 0`, `unresponsive_engines: [["bing", …], ["google cse", …]]` (внешний интернет не поднят — движки в таймауте, JSON-эндпоинт SearXNG отвечает `200`) |
+| health контейнеров | `docker ps` | `scanner`, `browser` — healthy |
+
+## 4. Отклонения и замечания
+
+1. **`katana`/`wafw00f` не пиннят https IP-литералом** — в отличие от плана. Причина: у обоих нет
+   `-sni`, переписывание хоста на IP ломает TLS ServerName и даёт пустой результат. Пиннинг остаётся
+   для `http`, для `https` работают дотайл-валидация, `-e private-ips` (katana) и полный набор
+   заголовков (wafw00f).
+2. **`wafw00f -H` заменяет заголовки, а не добавляет** — проверено по исходникам
+   (`wafw00f/lib/evillib.py`: `if head: self.headers = head`). Без записи полного дефолтного набора
+   пиннованный проб становился «чистым» ложно.
+3. **`web_search.execute` падал на строковом `max_results`** — не было в списке находок, исправлено.
+4. **`browser` контейнер** требовал `HOME` в `entrypoint.sh` (см. §2.5) — иначе `browser_fetch` в
+   production-пути нерабочий; образ пересобран и перезапущен, `browser` healthy.
+5. **SC-16 (`SKIP_VPN_ROUTE_CHECK` / `SKIP_VPN_TOKEN_CHECK`) не тронуты** по согласованию.
+
+## 5. Что осталось на Batch 4
+
+1. **SC-16**: удаление `SKIP_*`-байпасов — нужен стенд с поднятым `vpn-gateway` (тесты держатся на них).
+2. **SC-09/SC-17 и прочие точечные** находки `CODE_REVIEW_SCANNER.md`, не входящие в Batch 3B.
+3. **Внешний интернет не поднят**: живые пробы `web_search`, `nuclei` (сетевые шаблоны), `naabu`/`nmap`
+   через WARP невозможны; проверка выполнена на локальных мишенях и моках.
+4. **Незакоммиченные изменения чужой работы**: в рабочем дереве остались 16 файлов с mtime `08:44`
+   (`api/jobs.py`, `api/server.py`, `scanner_mcp/server.py`, `wrappers/storage.py`,
+   `wrappers/validation.py`, `tools/{dns,email_harvest,exiftool,favicon_hash,gitleaks,html_artifacts,
+   nmap,registry,service_fingerprint,usql,whois}.py`) — они изменены после коммита `c29d600` не этим
+   батчем и в коммит Batch 3B **не включены**; их тесты и линтеры проходят вместе с Batch 3B.
+5. **Пересбор образа `scanner`** — код Batch 3B в образ ещё не попал (см. §6): нужен
+   `docker compose build scanner` + перезапуск, иначе production-контейнер работает на коде Batch 3A.
+
+## 6. Состояние хоста после Batch 3B
+
+Образ `browser-browser:latest` пересобран (правка `browser/entrypoint.sh`), контейнер `browser`
+перезапущен — `healthy`. Образ `scanner-scanner:latest` **не пересобран** (создан ~3 часа назад, до
+Batch 3B): в контейнере `scanner` смонтирован только `./scanner/data -> /opt/data`, а код попадает в
+образ через `COPY tools/wrappers/api/configs/tests/scanner_mcp` (`Dockerfile:304-309`). Поэтому живые
+пробы Batch 3B выполнялись после `docker cp` изменённых файлов в работающий контейнер; при перезапуске
+`scanner` без пересборки `/opt/scanner` откатится к коду образа Batch 3A. Контейнеры `scanner`,
+`searxng`, `browser` — `healthy`. Пробная мишень (`python3 /tmp/srv.py` на `127.0.0.1:8099`) и её
+артефакты в `/tmp` контейнера `scanner` удалены, процесс остановлен. Временный worktree `/tmp/b3bcheck`
+удалён (`git worktree list` — только основной). Сети и volumes не менялись.
