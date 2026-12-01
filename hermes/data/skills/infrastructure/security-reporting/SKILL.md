@@ -43,7 +43,7 @@ Use this skill whenever compiling final deliverables, formal reports, malware/C2
    - **`NOT TESTABLE`** — closed/filtered environment, UDP silence, missing capture layer, or ≥3 identical tool errors on one target.
 3. **Mandatory Port Coverage Declaration (For Active Scans):**
    - Every active port audit table MUST classify each scanned port as: `open — banner captured` (with raw quote) | `open — no banner` | `filtered` | `closed` | `not-tested`.
-   - Record the scanner egress chain used during active probing (e.g., `01_awg_fr → 06_awg_swe_no_WARP → 01_awg_fr`).
+   - Record the scanner egress chain used during active probing (e.g., `WARP-profile → no-WARP-profile → WARP-profile`; profile names are operator-owned and resolved at runtime via `gateway_profiles()` — record the actual names from the session, never hardcoded templates).
 4. **Strict IoC Defanging & Operator Isolation:**
    - Defang every target IP, domain, URL, and email (`198.51.100[.]24`, `hxxps://evil[.]example`, `admin[at]evil[.]example`).
    - Never include Hermes host IPs, gateway exit IPs, or internal container names as target findings.
