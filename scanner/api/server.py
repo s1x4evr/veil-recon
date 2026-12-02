@@ -12,7 +12,7 @@ from wrappers.common import BASE_DIR
 from wrappers.executor import execute, sanitize_args
 from wrappers.validation import ValidationError
 
-from api.jobs import JobManager
+from api.jobs import JOB_RETENTION_SECONDS, JobManager
 
 
 # SC-12: REST API нужен ТОЛЬКО внутри контейнера (FastMCP ходит в него по
@@ -344,6 +344,11 @@ class ScannerAPIHandler(
                     "status": "error",
                     "error": "Job not found",
                     "job_id": job_id,
+                    "hint": (
+                        "Unknown job id for this container. Finished jobs are kept for "
+                        f"{JOB_RETENTION_SECONDS}s; job ids do not survive a container "
+                        "rebuild. Use the job_id returned by the tool response."
+                    ),
                 },
             )
 

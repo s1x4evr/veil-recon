@@ -45,6 +45,43 @@ def validate(args: list) -> list:
     return [job_id]
 
 
+def _recent_jobs(tool: str, limit: int = 5) -> list[dict]:
+    """JR-04: «Job not found» без подсказки — тупик для агента: он теряет
+    результат пассивной разведки и вынужден повторять дорогой запрос."""
+    recent: list[dict] = []
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return recent
+    entries = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(JOBS_DIR, name)
+        try:
+            mtime = os.path.getmtime(path)
+            with open(path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("tool") != tool:
+            continue
+        entries.append(
+            (
+                mtime,
+                {
+                    "job_id": meta.get("job_id") or name[: -len(".json")],
+                    "status": meta.get("status"),
+                    "age_seconds": int(time.time() - mtime),
+                    "count": meta.get("count"),
+                },
+            )
+        )
+    for _, entry in sorted(entries, key=lambda item: item[0], reverse=True)[:limit]:
+        recent.append(entry)
+    return recent
+
+
 def execute(args: list, timeout: int = 5) -> dict:
     job_id = args[0]
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
@@ -54,6 +91,15 @@ def execute(args: list, timeout: int = 5) -> dict:
             "status": "error",
             "job_id": job_id,
             "error": "Job not found",
+            "error_code": "job_not_found",
+            "searched_path": job_file,
+            "hint": (
+                "The id is unknown to this container. Finished job files are kept for "
+                f"{int(os.getenv('SCANNER_JOB_RETENTION_SECONDS', '3600'))}s and "
+                "queued/running ones until they go terminal; ids do not survive an image "
+                "rebuild. Use the job_id from the subfinder response, or one of recent_jobs."
+            ),
+            "recent_jobs": _recent_jobs("subfinder"),
         }
 
     try:

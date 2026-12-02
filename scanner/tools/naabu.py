@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -30,9 +31,16 @@ BUILTIN_PROFILES: dict[str, dict] = {
         "udp": "53,123,161,500,1194,51820",
         "use_up": True,
     },
+    # NS-01: `standard` на высоком RTT (no-WARP WireGuard ~100 мс) давал 0 портов
+    # при дефолтных naabu-параметрах (rate 1000 pps, timeout 1s). Профиль теперь
+    # явно задаёт умеренный rate, увеличенные retries/timeout и timing-шаблон.
     "standard": {
         "description": "Nmap Top 1000 TCP ports",
         "top_ports": 1000,
+        "rate": 200,
+        "retries": 5,
+        "timeout": "3s",
+        "timing": 2,
     },
     "extended": {
         "description": "Comprehensive infrastructure audit (Top 1000 + extra ports + probed UDP)",
@@ -113,7 +121,7 @@ def remaining_budget(cap: int) -> int:
     return min(cap, rem)
 
 
-def update_status(status, ports=None, err=None):
+def update_status(status, ports=None, err=None, extra=None):
     try:
         now = time.time()
         with open(job_file, "r", encoding="utf-8") as f:
@@ -123,6 +131,8 @@ def update_status(status, ports=None, err=None):
         data["elapsed_seconds"] = round(now - start_time, 2)
         if status in ["finished", "error"]:
             data["end_time"] = now
+        if extra:
+            data.update(extra)
         if ports is not None:
             sorted_ports = sorted(list(set(ports)))
             data["open_ports"] = sorted_ports
@@ -170,7 +180,10 @@ base_cmd = [
     "-host",
     pinned_ip,
     "-s",
-    "c",
+    wrapper_cfg.get("scan_type", "c"),
+    # NS-03: host discovery поверх туннеля даёт ложные «host down» и, как
+    # следствие, пустой отчёт без единого probe'а.
+    "-Pn",
     "-json",
     "-silent",
     # SC-20: no update/version check on every scan invocation.
@@ -179,14 +192,50 @@ base_cmd = [
 
 # SC-19: one rate policy for every naabu invocation (upstream default is 1000 pps,
 # which hammers the shared VPN egress and gets the tunnel rate-limited).
-DEFAULT_TCP_RATE = 500
+DEFAULT_TCP_RATE = 300
+DEFAULT_TCP_RETRIES = 4
+DEFAULT_TCP_TIMEOUT = "2s"
 DEFAULT_UDP_RATE = 200
+
+# NS-04: «0 портов» на высоком RTT чаще всего ложный отрицательный результат
+# (туннель теряет SYN-ACK), а не реальное отсутствие сервисов. Одна повторная
+# попытка с терпеливыми параметрами отличает «портов нет» от «скан не дожил».
+VERIFY_RATE = 50
+VERIFY_RETRIES = 8
+VERIFY_TIMEOUT = "5s"
+VERIFY_MIN_BUDGET = 120
+
+
+def _tune_args(cfg, verify=False):
+    if verify:
+        rate = VERIFY_RATE
+        retries = VERIFY_RETRIES
+        timeout_value = VERIFY_TIMEOUT
+    else:
+        rate = int(cfg.get("rate") or DEFAULT_TCP_RATE)
+        retries = int(cfg.get("retries") or DEFAULT_TCP_RETRIES)
+        timeout_value = str(cfg.get("timeout") or DEFAULT_TCP_TIMEOUT)
+    rate = max(1, min(rate, 1000))
+    retries = max(0, min(retries, 10))
+    args = ["-rate", str(rate), "-retries", str(retries), "-timeout", timeout_value]
+    timing = cfg.get("timing")
+    if timing is not None and not verify:
+        args += ["-timing", str(max(0, min(int(timing), 5)))]
+    return args
 
 
 def _rate_arg(cfg):
-    rate = int(cfg.get("rate") or DEFAULT_TCP_RATE)
-    rate = max(1, min(rate, 1000))
-    return ["-rate", str(rate)]
+    return _tune_args(cfg)
+
+
+def _port_args(cfg):
+    if "top_ports" in cfg:
+        return ["-top-ports", str(cfg["top_ports"])]
+    if "tcp" in cfg:
+        return ["-p", cfg["tcp"]]
+    if "custom_ports" in cfg:
+        return ["-p", cfg["custom_ports"]]
+    return []
 
 
 try:
@@ -204,11 +253,7 @@ try:
         parse_lines(res.stdout)
 
     else:
-        cmd_tcp = list(base_cmd) + _rate_arg(cfg)
-        if "top_ports" in cfg:
-            cmd_tcp.extend(["-top-ports", str(cfg["top_ports"])])
-        elif "tcp" in cfg:
-            cmd_tcp.extend(["-p", cfg["tcp"]])
+        cmd_tcp = list(base_cmd) + _rate_arg(cfg) + _port_args(cfg)
 
         res_tcp = subprocess.run(
             cmd_tcp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=remaining_budget(240)
@@ -218,6 +263,37 @@ try:
             update_status("error", err=err_msg)
             sys.exit(1)
         parse_lines(res_tcp.stdout)
+
+        # NS-04: verification pass при пустом результате.
+        if not discovered_ports and _port_args(cfg) and deadline - time.time() > VERIFY_MIN_BUDGET:
+            verify_cmd = base_cmd + _tune_args(cfg, verify=True) + _port_args(cfg)
+            verify_rc = None
+            try:
+                res_verify = subprocess.run(
+                    verify_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=remaining_budget(300),
+                )
+                verify_rc = res_verify.returncode
+                if res_verify.stdout:
+                    parse_lines(res_verify.stdout)
+            except subprocess.TimeoutExpired:
+                pass
+            update_status(
+                "running",
+                ports=list(discovered_ports),
+                extra={
+                    "retry_pass": True,
+                    "retry_params": {
+                        "rate": VERIFY_RATE,
+                        "retries": VERIFY_RETRIES,
+                        "timeout": VERIFY_TIMEOUT,
+                        "returncode": verify_rc,
+                    },
+                },
+            )
 
         if "tcp_extra" in cfg:
             cmd_extra = base_cmd + _rate_arg(cfg) + ["-p", cfg["tcp_extra"]]
@@ -250,6 +326,31 @@ except subprocess.TimeoutExpired:
 except Exception as exc:
     update_status("error", err=str(exc))
 '''
+
+
+def _raw_sockets_available() -> bool:
+    """True if this process may open a raw TCP socket (needs CAP_NET_RAW/root)."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    probe.close()
+    return True
+
+
+def resolve_scan_type() -> str:
+    """NS-02: SYN-скан требует CAP_NET_RAW.
+
+    В контейнере `scanner` процесс работает от непривилегированного uid без
+    CAP_NET_RAW (см. NM-01 в tools/nmap.py), поэтому connect-скан — и
+    единственный возможный, и более предсказуемый поверх WireGuard-туннеля.
+    SYN включается только явным override'ом и только если raw-сокеты реально
+    доступны; при любом сомнении — connect.
+    """
+    requested = (os.getenv("SCANNER_NAABU_SCAN_TYPE") or "").strip().lower()
+    if requested in ("syn", "s") and _raw_sockets_available():
+        return "s"
+    return "c"
 
 
 def _validate_port_range(port_spec: str) -> None:
@@ -348,6 +449,22 @@ def execute(args: list, timeout: int = 300) -> dict:
     except Exception:
         total_budget = max(int(timeout), 300)
 
+    scan_type = resolve_scan_type()
+    scan_params = {
+        "scan_type": scan_type,
+        "rate": cfg.get("rate", 300),
+        "retries": cfg.get("retries", 4),
+        "timeout": cfg.get("timeout", "2s"),
+        "timing": cfg.get("timing"),
+        "host_discovery": False,
+        "verification_pass": {
+            "rate": 50,
+            "retries": 8,
+            "timeout": "5s",
+            "on": "empty_tcp_result",
+        },
+    }
+
     initial_state = {
         "job_id": job_id,
         "tool": "naabu",
@@ -364,6 +481,8 @@ def execute(args: list, timeout: int = 300) -> dict:
         "ports": [],
         "ports_str": "",
         "open_count": 0,
+        "scan_params": scan_params,
+        "retry_pass": False,
         "error": None,
     }
     atomic_write_json(job_file, initial_state)
@@ -375,6 +494,7 @@ def execute(args: list, timeout: int = 300) -> dict:
         "naabu_bin": naabu_bin,
         "start_time": now_ts,
         "total_budget": total_budget,
+        "scan_type": scan_type,
     }
     worker_script = WORKER_TEMPLATE.replace("__CFG_JSON__", repr(json.dumps(wrapper_cfg)))
 
@@ -391,5 +511,6 @@ def execute(args: list, timeout: int = 300) -> dict:
         "target": target,
         "pinned_ip": pinned_ip,
         "profile": profile_name,
+        "scan_params": scan_params,
         "egress_requirement": "no_WARP",
     }

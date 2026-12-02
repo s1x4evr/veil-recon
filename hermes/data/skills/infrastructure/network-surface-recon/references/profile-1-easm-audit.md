@@ -43,7 +43,7 @@
    - `wafw00f(url="https://<target_host>")`, `html_artifacts(url="https://<target_host>")`, `favicon_hash(target="https://<target_host>")`, `jarm(host="<origin_ip>", port=443)`
 2. Глубокая проверка TLS и пассивный аудит конфигураций:
    - `testssl(target="<target_host>", port=443)` → опрос `testssl_status(args=["<job_id>"])`
-   - `nuclei_audit(args=["https://<target_host>", "tech,ssl,headers,misconfig"])` → опрос `nuclei_status(args=["<job_id>"])`
+   - `nuclei_audit(args=["https://<target_host>", "tech,ssl,headers,misconfig,exposure"])` → опрос `nuclei_status(args=["<job_id>"])`
 3. Контролируемое исследование веб-путей (только на согласованном периметре):
    - `katana(url="https://<target_host>", depth=2)`
    - `gobuster(args=["dir", "https://<target_host>", "common", "5", "", "200"])` (при soft-404 добавить `exclude_length`) → опрос `gobuster_status(args=["<job_id>"])` или `ffuf(url="https://<target_host>/FUZZ", wordlist="/opt/tools/wordlists/seclists/Discovery/Web-Content/common.txt")` → опрос `ffuf_status(args=["<job_id>"])`

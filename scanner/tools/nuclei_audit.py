@@ -29,7 +29,11 @@ NUCLEI_PROJECT_DIR = os.path.join(
     os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "nuclei-projects"
 )
 
-ALLOWED_TAGS = {"tech", "ssl", "dns", "headers", "misconfig"}
+# NU-01: `exposure` добавлен в белый список — он нужен методичке (поиск
+# открытых .git/.env/backup-архивов), но остаётся за теми же ограничителями
+# ниже: -severity info,low и -exclude-tags cve,rce,sqli,xss,lfi,ssrf,fuzz,dos,
+# default-login. Пассивный профиль не превращается в эксплуатационный.
+ALLOWED_TAGS = {"tech", "ssl", "dns", "headers", "misconfig", "exposure"}
 
 DEFAULT_TIMEOUT = 300
 

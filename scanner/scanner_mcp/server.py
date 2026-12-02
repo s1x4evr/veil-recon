@@ -967,19 +967,23 @@ def usql(
 @mcp.tool()
 def wafw00f(
     url: str | None = None,
+    target: str | None = None,
     args: list[str] | None = None,
 ) -> str:
     """Detect Web Application Firewall (WAF) protecting a website.
 
     Args:
         url: Complete web URL (e.g. 'https://example.com').
+        target: Alias for url — skills/runbooks call wafw00f(target=...).
         args: Legacy argument list fallback.
     """
     if args:
         return execute_tool("wafw00f", args, timeout=45.0)
-    if not url:
-        raise ValueError("Parameter 'url' is required.")
-    return execute_tool("wafw00f", [str(url).strip()], timeout=45.0)
+    # MS-02: без алиаса target= вызов падал с «Parameter 'url' is required».
+    chosen = url or target
+    if not chosen:
+        raise ValueError("Parameter 'url' (or 'target') is required.")
+    return execute_tool("wafw00f", [str(chosen).strip()], timeout=45.0)
 
 
 @mcp.tool()
@@ -1244,9 +1248,23 @@ def naabu(args: list[str] | None = None) -> str:
 
 
 @mcp.tool()
-def naabu_status(args: list[str] | None = None) -> str:
-    """Check status and retrieve results for a background Naabu port scan."""
-    return execute_tool("naabu_status", args)
+def naabu_status(
+    job_id: str | None = None,
+    args: list[str] | None = None,
+) -> str:
+    """Check status and retrieve results for a background Naabu port scan.
+
+    Args:
+        job_id: UUID returned by the naabu tool (same convention as nmap_status).
+        args: Legacy positional fallback, e.g. ['<job_id>'].
+    """
+    # MS-01: skills и runbooks зовут naabu_status(job_id=...). Раньше параметр
+    # был только `args`, и такой вызов падал на валидации схемы инструмента.
+    if args:
+        return execute_tool("naabu_status", args)
+    if not job_id or not str(job_id).strip():
+        raise ValueError("Parameter 'job_id' is required.")
+    return execute_tool("naabu_status", [str(job_id).strip()])
 
 
 @mcp.tool()

@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+import ssl
+import urllib.error
+
 from datetime import datetime, timedelta, timezone
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import shutil
 from subprocess import TimeoutExpired
+import threading
 import time
 import urllib.parse
 from unittest.mock import MagicMock, patch
@@ -34,6 +39,7 @@ from tools import (
     enrich_domain,
     enrich_ip,
     exiftool,
+    favicon_hash,
     ffuf,
     ffuf_status,
     gitleaks,
@@ -1482,3 +1488,379 @@ def test_batch4_browser_keeps_diagnostics_on_waf_and_error_pages():
     assert ok["status"] == "success"
     assert "html_preview" not in ok
     assert ok["http_status"] == 200
+
+
+# ==============================================================================
+# 9. Batch 5 — фиксы «боевого прогона» (naabu / testssl / TLS / curl / jobs / MCP / searxng)
+# ==============================================================================
+
+
+def test_batch5_naabu_standard_profile_survives_high_rtt():
+    """NS-01: на RTT ~100 мс дефолты naabu (rate 1000 pps, timeout 1s) давали 0 портов."""
+    cfg = naabu.BUILTIN_PROFILES["standard"]
+    assert cfg["rate"] == 200
+    assert cfg["retries"] == 5
+    assert cfg["timeout"] == "3s"
+    assert cfg["timing"] == 2
+
+    # NS-04: verification-pass — терпеливые параметры без -timing.
+    tmpl = naabu.WORKER_TEMPLATE
+    assert "VERIFY_RATE = 50" in tmpl
+    assert "VERIFY_RETRIES = 8" in tmpl
+    assert 'VERIFY_TIMEOUT = "5s"' in tmpl
+    assert '"-rate", str(rate)' in tmpl
+    assert '"-retries", str(retries)' in tmpl
+    assert '"-timing", str(' in tmpl
+
+    # NS-03: host discovery поверх WireGuard-туннеля даёт ложное «host down».
+    assert '"-Pn"' in tmpl
+
+
+def test_batch5_naabu_uses_connect_scan_without_cap_net_raw(monkeypatch):
+    """NS-02: SYN требует CAP_NET_RAW; без него — connect-скан, а не пустой отчёт."""
+    monkeypatch.delenv("SCANNER_NAABU_SCAN_TYPE", raising=False)
+    assert naabu.resolve_scan_type() == "c"
+
+    monkeypatch.setenv("SCANNER_NAABU_SCAN_TYPE", "syn")
+    monkeypatch.setattr(naabu, "_raw_sockets_available", lambda: False)
+    assert naabu.resolve_scan_type() == "c"
+
+    monkeypatch.setattr(naabu, "_raw_sockets_available", lambda: True)
+    assert naabu.resolve_scan_type() == "s"
+
+
+def test_batch5_naabu_job_records_verification_pass(tmp_path: Path, monkeypatch):
+    """NS-04: job-файл обязан нести план verification-pass, иначе статус не отличит
+    «портов нет» от «скан не дожил»."""
+    monkeypatch.setattr(naabu, "JOBS_DIR", str(tmp_path))
+    monkeypatch.setattr(naabu.subprocess, "Popen", lambda *a, **k: MagicMock())
+
+    res = naabu.execute(["example.com", "93.184.216.34", "standard", "profile"])
+    assert res["status"] == "success"
+
+    meta = json.loads((tmp_path / f"{res['job_id']}.json").read_text(encoding="utf-8"))
+    params = meta["scan_params"]
+    assert params["scan_type"] == "c"
+    assert params["rate"] == 200
+    assert params["host_discovery"] is False
+    assert params["verification_pass"]["on"] == "empty_tcp_result"
+    assert params["verification_pass"]["rate"] == 50
+    assert meta["retry_pass"] is False
+
+
+def test_batch5_naabu_status_flags_unverified_zero_ports(tmp_path: Path, monkeypatch):
+    """NS-05: пустой результат без verification-pass не имеет права выглядеть как «портов нет»."""
+    monkeypatch.setattr(naabu_status, "JOBS_DIR", str(tmp_path))
+    job_id = "6f1a2b3c-0000-4000-8000-000000000001"
+    (tmp_path / f"{job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "tool": "naabu",
+                "target": "example.com",
+                "status": "finished",
+                "ports": [],
+                "retry_pass": False,
+                "start_time": time.time() - 10,
+                "end_time": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = naabu_status.execute([job_id])
+    assert res["count"] == 0
+    assert res["unverified_zero_ports"] is True
+    assert "UNVERIFIED" in res["warning"]
+
+
+def test_batch5_status_tools_explain_job_not_found(tmp_path: Path, monkeypatch):
+    """JR-04: «Job not found» обязан подсказывать окно retention и живые job_id."""
+    monkeypatch.setattr(naabu_status, "JOBS_DIR", str(tmp_path))
+    monkeypatch.setattr(subfinder_status, "JOBS_DIR", str(tmp_path))
+
+    for idx, (tool, mod) in enumerate((("naabu", naabu_status), ("subfinder", subfinder_status))):
+        known = f"aaaaaaaa-0000-4000-8000-00000000000{idx}"
+        (tmp_path / f"{known}.json").write_text(
+            json.dumps({"job_id": known, "tool": tool, "status": "finished", "count": 3}),
+            encoding="utf-8",
+        )
+        res = mod.execute(["00000000-0000-4000-8000-000000000000"])
+        assert res["error_code"] == "job_not_found"
+        assert res["searched_path"].endswith(".json")
+        assert "retention" in res["hint"] or "kept for" in res["hint"]
+        assert len(res["recent_jobs"]) == 1
+        assert res["recent_jobs"][0]["job_id"] == known
+        assert res["recent_jobs"][0]["status"] == "finished"
+
+
+def test_batch5_testssl_pins_with_ip_not_sni():
+    """TS-01: у testssl.sh 3.x нет флага --sni (unrecognized option → exit 1)."""
+    tmpl = testssl.WORKER_TEMPLATE
+    assert '"--ip", pinned_ip' in tmpl
+    assert '"--sni"' not in tmpl
+
+
+def test_batch5_testssl_keeps_hostname_endpoint_for_sni(tmp_path: Path, monkeypatch):
+    """TS-01: endpoint остаётся доменным (SNI/Host корректны), pin даёт --ip."""
+    monkeypatch.setattr(testssl, "JOBS_DIR", str(tmp_path))
+    monkeypatch.setattr(testssl.subprocess, "Popen", lambda *a, **k: MagicMock())
+
+    res = testssl.execute(["example.com", "93.184.216.34", 8443])
+    assert res["status"] == "success"
+
+    meta = json.loads((tmp_path / f"{res['job_id']}.json").read_text(encoding="utf-8"))
+    assert meta["endpoint"] == "example.com:8443"
+    assert meta["sni"] == "example.com"
+    assert meta["pinned_ip"] == "93.184.216.34"
+
+
+def test_batch5_curl_uses_single_resolve_with_ipv4_first(monkeypatch):
+    """CU-03: несколько --resolve для одной host:port пары перезаписывают друг друга."""
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = "HTTP/1.1 200 OK"
+        proc.stderr = ""
+        return proc
+
+    monkeypatch.setattr(curl, "has_global_ipv6", lambda: True)
+    monkeypatch.setattr(curl, "run", fake_run)
+
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["2606:4700:4700::1111", "93.184.216.34"], ""),
+    ):
+        res = curl.execute(("https://example.com/", False, []))
+
+    cmd = captured["cmd"]
+    assert cmd.count("--resolve") == 1
+    resolve = cmd[cmd.index("--resolve") + 1]
+    assert resolve == "example.com:443:93.184.216.34,2606:4700:4700::1111"
+    assert "[" not in resolve
+    assert "--connect-timeout" in cmd
+    assert res["resolve"] == resolve
+    assert res["pinned_addresses"] == ["2606:4700:4700::1111", "93.184.216.34"]
+
+
+def test_batch5_curl_reports_missing_ipv6_egress(monkeypatch):
+    """CU-03: AAAA-only цель без IPv6-egress — честная ошибка вместо «Couldn't connect (0 ms)»."""
+    monkeypatch.setattr(curl, "has_global_ipv6", lambda: False)
+    monkeypatch.setattr(curl, "run", lambda *a, **k: pytest.fail("curl must not be spawned"))
+
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["2606:4700:4700::1111"], ""),
+    ):
+        res = curl.execute(("https://ipv6only.example.org/", False, []))
+
+    assert res["status"] == "error"
+    assert res["error_code"] == "no_ipv6_egress"
+
+
+def test_batch5_favicon_hash_keeps_explicit_http_scheme():
+    """FH-01: явный http:// не поднимается до https:// — иначе фавикон хоста
+    только на 80/tcp становится недостижимым."""
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["93.184.216.34"], ""),
+    ):
+        normalized, pinned, host_header = favicon_hash._validate_single_url("http://example.com")
+
+    assert normalized == "http://example.com/favicon.ico"
+    # pinned URL обязан остаться на http:// и содержать IP-литерал (pin), а не домен
+    pinned_parts = urllib.parse.urlsplit(pinned)
+    assert pinned_parts.scheme == "http"
+    assert pinned_parts.path == "/favicon.ico"
+    assert pinned_parts.hostname is not None
+    ipaddress.ip_address(pinned_parts.hostname)
+    assert host_header == "example.com"
+
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["93.184.216.34"], ""),
+    ):
+        bare, _, _ = favicon_hash._validate_single_url("example.com")
+    assert bare.startswith("https://")
+
+
+def test_batch5_favicon_hash_marks_unverified_tls_but_keeps_hashes(monkeypatch):
+    """FH-02: self-signed сертификат не должен терять находку; результат помечается."""
+    seen: list[bool] = []
+
+    def fake_fetch(url, pinned_url, host_header, timeout, insecure=False):
+        seen.append(bool(insecure))
+        if not insecure:
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(18, "certificate verify failed: self signed certificate")
+            )
+        return b"\x00\x00\x01\x00fake-icon", "image/x-icon", None
+
+    monkeypatch.setattr(favicon_hash, "_fetch_url", fake_fetch)
+
+    res = favicon_hash.execute(
+        [
+            "https://example.com/favicon.ico",
+            "https://93.184.216.34/favicon.ico",
+            "example.com",
+            False,
+        ]
+    )
+
+    assert seen == [False, True]
+    assert res["status"] == "success"
+    assert res["tls_verified"] is False
+    assert "self signed" in res["tls_error"]
+    assert res["shodan_hash"]
+    assert res["md5"]
+
+
+def test_batch5_favicon_hash_does_not_disable_tls_on_network_error(monkeypatch):
+    """FH-02: сетевая ошибка (не сертификат) не должна молча включать insecure."""
+
+    def fake_fetch(url, pinned_url, host_header, timeout, insecure=False):
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(favicon_hash, "_fetch_url", fake_fetch)
+
+    res = favicon_hash.execute(
+        [
+            "https://example.com/favicon.ico",
+            "https://93.184.216.34/favicon.ico",
+            "example.com",
+            False,
+        ]
+    )
+    assert res["status"] == "error"
+    assert res["tls_verified"] is True
+
+
+def test_batch5_html_artifacts_marks_unverified_tls(monkeypatch):
+    """HA-02: тот же контракт для html_artifacts — контент берётся, tls_verified: false."""
+    seen: list[bool] = []
+
+    def fake_fetch(url, timeout, insecure=False):
+        seen.append(bool(insecure))
+        if not insecure:
+            raise ssl.SSLCertVerificationError(18, "certificate verify failed: certificate has expired")
+        return (
+            '<html><body><p>Example Domain</p><meta name="generator" content="Drupal 10"></body></html>',
+            "text/html",
+            None,
+        )
+
+    monkeypatch.setattr(html_artifacts, "_fetch_pinned", fake_fetch)
+
+    res = html_artifacts.execute(["https://example.com"])
+    assert seen == [False, True]
+    assert res["status"] == "success"
+    assert res["tls_verified"] is False
+    assert "expired" in res["tls_error"]
+    assert res["cms_attribution"]["meta_generator"] == "Drupal 10"
+
+
+def test_batch5_nuclei_allows_exposure_within_passive_limiters():
+    """NU-01: allowlist тегов совпадает с методичкой; пассивные ограничители не ослабляются."""
+    assert nuclei_audit.ALLOWED_TAGS == {"tech", "ssl", "dns", "headers", "misconfig", "exposure"}
+
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["93.184.216.34"], ""),
+    ):
+        args = nuclei_audit.validate(["https://example.com", "exposure,dns"])
+    assert args[4] == "exposure,dns"
+
+    with patch(
+        "wrappers.validation.check_target",
+        return_value=(True, ["93.184.216.34"], ""),
+    ):
+        with pytest.raises(ValidationError):
+            nuclei_audit.validate(["https://example.com", "exposure,exploit"])
+
+    tmpl = nuclei_audit.WORKER_TEMPLATE
+    assert '"-severity", "info,low"' in tmpl
+    assert '"-exclude-tags", "cve,rce,sqli,xss,lfi,ssrf,fuzz,dos,default-login"' in tmpl
+
+
+def test_batch5_mcp_tools_accept_skill_documented_params(monkeypatch):
+    """MS-01/MS-02: skills и runbooks зовут naabu_status(job_id=...) и wafw00f(target=...)."""
+    captured: dict = {}
+
+    def fake_execute_tool(tool, args, timeout=None):
+        captured["tool"] = tool
+        captured["args"] = args
+        return json.dumps({"status": "success"})
+
+    monkeypatch.setattr(mcp_server, "execute_tool", fake_execute_tool)
+
+    mcp_server.naabu_status(job_id="11111111-1111-4111-8111-111111111111")
+    assert captured["args"] == ["11111111-1111-4111-8111-111111111111"]
+
+    mcp_server.naabu_status(args=["22222222-2222-4222-8222-222222222222"])
+    assert captured["args"] == ["22222222-2222-4222-8222-222222222222"]
+
+    with pytest.raises(ValueError):
+        mcp_server.naabu_status()
+
+    mcp_server.wafw00f(target="https://example.com")
+    assert captured["tool"] == "wafw00f"
+    assert captured["args"] == ["https://example.com"]
+
+    mcp_server.wafw00f(url="https://example.org")
+    assert captured["args"] == ["https://example.org"]
+
+    with pytest.raises(ValueError):
+        mcp_server.wafw00f()
+
+
+def test_batch5_job_manager_persists_queued_job_at_submit(tmp_path: Path, monkeypatch):
+    """JR-02: job-файл пишется до старта воркера, иначе GET /jobs/<id> отдаёт 404
+    в окне между submit() и началом выполнения и после рестарта контейнера."""
+    monkeypatch.setattr("api.jobs.BASE_DIR", tmp_path)
+    started = threading.Event()
+
+    def fake_execute(tool, args, timeout=None, pre_validated=False):
+        started.set()
+        return {"status": "success", "data": {"ok": True}}
+
+    monkeypatch.setattr("api.jobs.execute", fake_execute)
+
+    jm = JobManager(retention_seconds=3600)
+    jm._stop_retention.set()
+
+    job = jm.submit(
+        "usql",
+        ["postgres", "1.1.1.1", 5432, "admin", "UltraSecretPass_777!", "prod"],
+    )
+    job_file = tmp_path / "jobs" / f"{job.job_id}.json"
+    assert job_file.is_file(), "queued job must be resolvable on disk immediately"
+
+    meta = json.loads(job_file.read_text(encoding="utf-8"))
+    assert meta["job_id"] == job.job_id
+    assert meta["tool"] == "usql"
+    assert "UltraSecretPass_777!" not in json.dumps(meta)
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        meta = json.loads(job_file.read_text(encoding="utf-8"))
+        if meta["status"] == "success":
+            break
+        time.sleep(0.05)
+    assert meta["status"] == "success"
+    assert meta["finished_at"]
+
+
+def test_batch5_searxng_disables_yahoo_engine():
+    """SX-05: yahoo стабильно уходит в outgoing timeout и обесценивает web_search."""
+    settings = REPO_ROOT.parent / "searxng" / "searxng" / "settings.yml"
+    if not settings.is_file():
+        pytest.skip("searxng settings.yml is not shipped in the scanner image")
+
+    cfg = yaml.safe_load(settings.read_text(encoding="utf-8"))
+    engines = {e["name"]: e for e in cfg["engines"]}
+    assert engines["yahoo"]["disabled"] is True
+    for stable in ("bing", "yandex", "seznam"):
+        assert engines[stable]["disabled"] is False

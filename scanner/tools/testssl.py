@@ -31,6 +31,7 @@ job_file = cfg["job_file"]
 report_json = cfg["report_json"]
 target_endpoint = cfg["target_endpoint"]
 sni_host = cfg.get("sni_host")
+pinned_ip = cfg.get("pinned_ip")
 binary = cfg["binary"]
 worker_timeout = int(cfg.get("worker_timeout", 600))
 start_time = float(cfg["start_time"])
@@ -82,7 +83,11 @@ cmd = [
     "--openssl-timeout", "10",
 ]
 if sni_host:
-    cmd.extend(["--sni", sni_host])
+    # TS-01: у testssl.sh 3.x нет опции `--sni` (boot: "unrecognized option
+    # '--sni'" → exit 1, JSON-отчёт не создаётся). Канонический способ сохранить
+    # SNI/Host при IP-pinning — передать домен URI и `--ip <pinned_ip>`:
+    # SNI, сертификат и отчёт остаются по имени, а соединение идёт на валидированный IP.
+    cmd.extend(["--ip", pinned_ip])
 cmd.append(target_endpoint)
 
 try:
@@ -177,8 +182,14 @@ def execute(args: list, timeout: int = 600) -> dict:
 
     ip_obj = ipaddress.ip_address(pinned_ip)
     ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
-    target_endpoint = f"{ip_host}:{port}"
+
+    # TS-01: для домена endpoint остаётся доменным (SNI + Host заголовки
+    # корректны), а pinning даёт `--ip`. Для IP-литерала endpoint — сам IP.
     sni_host = target if parse_literal(target) is None else None
+    if sni_host is not None:
+        target_endpoint = f"{sni_host}:{port}"
+    else:
+        target_endpoint = f"{ip_host}:{port}"
 
     try:
         policy_cfg = check_tool("testssl")
@@ -193,6 +204,8 @@ def execute(args: list, timeout: int = 600) -> dict:
         "target": target,
         "pinned_ip": pinned_ip,
         "port": port,
+        "endpoint": target_endpoint,
+        "sni": sni_host,
         "status": "queued",
         "worker_pid": None,
         "start_time": now_ts,
@@ -208,6 +221,7 @@ def execute(args: list, timeout: int = 600) -> dict:
         "report_json": report_json,
         "target_endpoint": target_endpoint,
         "sni_host": sni_host,
+        "pinned_ip": pinned_ip,
         "binary": binary,
         "worker_timeout": worker_timeout,
         "start_time": now_ts,
@@ -227,4 +241,6 @@ def execute(args: list, timeout: int = 600) -> dict:
         "target": target,
         "pinned_ip": pinned_ip,
         "port": port,
+        "endpoint": target_endpoint,
+        "sni": sni_host,
     }

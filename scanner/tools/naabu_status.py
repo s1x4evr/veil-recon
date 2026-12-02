@@ -49,12 +49,63 @@ def validate(args: list) -> list:
     return [job_id.lower()]
 
 
+def _recent_jobs(tool: str, limit: int = 5) -> list[dict]:
+    """JR-04: «Job not found» без подсказки — тупик. Перечисляем свежайшие
+    задачи того же инструмента, чтобы агент мог восстановиться без повтора
+    дорогого скана."""
+    recent: list[dict] = []
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return recent
+    entries = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(JOBS_DIR, name)
+        try:
+            mtime = os.path.getmtime(path)
+            with open(path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("tool") != tool:
+            continue
+        entries.append(
+            (
+                mtime,
+                {
+                    "job_id": meta.get("job_id") or name[: -len(".json")],
+                    "status": meta.get("status"),
+                    "age_seconds": int(time.time() - mtime),
+                    "count": meta.get("open_count", meta.get("count")),
+                },
+            )
+        )
+    for _, entry in sorted(entries, key=lambda item: item[0], reverse=True)[:limit]:
+        recent.append(entry)
+    return recent
+
+
 def execute(args: list, timeout: int = 10) -> dict:
     job_id = args[0]
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
 
     if not os.path.isfile(job_file):
-        return {"status": "error", "error": f"Job {job_id} not found."}
+        return {
+            "status": "error",
+            "job_id": job_id,
+            "error": f"Job {job_id} not found.",
+            "error_code": "job_not_found",
+            "searched_path": job_file,
+            "hint": (
+                "Job id is unknown to this container (retention window is "
+                f"{int(os.getenv('SCANNER_JOB_RETENTION_SECONDS', '3600'))}s for "
+                "finished jobs; ids do not survive a container rebuild). "
+                "Use the job_id returned by this tool's own response."
+            ),
+            "recent_jobs": _recent_jobs("naabu"),
+        }
 
     try:
         with open(job_file, "r", encoding="utf-8") as f:
@@ -75,6 +126,16 @@ def execute(args: list, timeout: int = 10) -> dict:
         ports = job.get("ports") or job.get("open_ports") or []
         ports = sorted(list(set(ports)))
 
+        if not ports and not job.get("retry_pass"):
+            # NS-05: пустой отчёт без verification-pass нельзя публиковать как
+            # «портов нет» — это ровно тот ложный negative, который ломал отчёт.
+            result_note = (
+                "Zero open ports without a verification pass: treat as UNVERIFIED, "
+                "re-scan with nmap quick or a wider naabu profile before concluding."
+            )
+        else:
+            result_note = None
+
         elapsed = job.get("elapsed_seconds")
         if elapsed is None and "start_time" in job and "end_time" in job:
             elapsed = round(job["end_time"] - job["start_time"], 2)
@@ -85,12 +146,17 @@ def execute(args: list, timeout: int = 10) -> dict:
             "target": target,
             "profile": job.get("profile"),
             "ports_spec": job.get("ports_spec"),
+            "scan_params": job.get("scan_params"),
+            "retry_pass": job.get("retry_pass", False),
             "open_ports": ports,
             "ports_str": job.get("ports_str") or ",".join(str(p) for p in ports),
             "count": len(ports),
             "elapsed_seconds": elapsed,
             "error": job.get("error"),
         }
+        if result_note:
+            result["unverified_zero_ports"] = True
+            result["warning"] = result_note
         if len(ports) > 50:
             result["warning"] = (
                 "High open-port count (>50): likely Cloudflare WARP early SYN-ACK or SYN reflector; "

@@ -29,7 +29,13 @@ USER_AGENT = (
 
 
 def _validate_single_url(raw_target: str) -> tuple[str, str, str]:
-    """Validate URL/host against SSRF and return (normalized_url, pinned_url, host_header)."""
+    """Validate URL/host against SSRF and return (normalized_url, pinned_url, host_header).
+
+    FH-01: схема сохраняется как есть — явный `http://` НЕ поднимается до
+    `https://` (иначе фавикон хоста, живущего только на 80/tcp, становится
+    недостижимым, а отчёт теряет реальный результат). Без схемы по умолчанию
+    берётся https.
+    """
     target = raw_target.strip()
     if not target.startswith(("http://", "https://")):
         target = f"https://{target}"
@@ -100,6 +106,8 @@ def _fetch_url(
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     else:
+        # FH-02: pinned_url использует IP-литерал, поэтому имя хоста не сверяется;
+        # цепочка сертификата при этом проверяется полностью.
         ctx.check_hostname = False  # pinned_url uses IP literal; certificate chain is still verified
 
     req = urllib.request.Request(pinned_url, headers=headers)
@@ -124,6 +132,29 @@ def _fetch_url(
         raise
 
 
+def _tls_verification_error(exc: Exception) -> str | None:
+    """FH-02: вернуть причину, если ошибка вызвана проверкой сертификата (не сетью)."""
+    candidates = [exc]
+    reason = getattr(exc, "reason", None)
+    if reason is not None:
+        candidates.append(reason)
+    for candidate in candidates:
+        if isinstance(candidate, ssl.SSLCertVerificationError):
+            message = (
+                getattr(candidate, "verify_message", None)
+                or getattr(candidate, "reason", None)
+                or candidate.strerror
+                or str(candidate)
+            )
+            return str(message)
+        if isinstance(candidate, ssl.SSLError):
+            # Просроченный/недоверенный сертификат приходит как verify error.
+            text = str(candidate).lower()
+            if "certificate" in text or "cert_" in text:
+                return str(candidate)
+    return None
+
+
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Download favicon following safe redirects and compute cryptographic hashes."""
     if len(args) == 4:
@@ -132,16 +163,30 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         current_url, current_pinned, current_host, insecure = validate(list(args))
 
     history = [current_url]
+    tls_verified = not bool(insecure)
+    tls_error: str | None = None
 
     try:
         for _ in range(MAX_REDIRECTS + 1):
-            data, content_type, redirect_target = _fetch_url(
-                current_url,
-                current_pinned,
-                current_host,
-                timeout=timeout,
-                insecure=bool(insecure),
-            )
+            try:
+                data, content_type, redirect_target = _fetch_url(
+                    current_url,
+                    current_pinned,
+                    current_host,
+                    timeout=timeout,
+                    insecure=bool(insecure),
+                )
+            except (ssl.SSLError, urllib.error.URLError) as tls_exc:
+                reason = _tls_verification_error(tls_exc) if not insecure else None
+                if reason is None:
+                    raise
+                # FH-02: self-signed / просроченный сертификат — не причина
+                # терять находку. Повторяем ТОТ ЖЕ pinned URL с отключённой
+                # проверкой цепочки; SSRF-валидация и IP-pinning не меняются.
+                insecure = True
+                tls_verified = False
+                tls_error = reason
+                continue
 
             if redirect_target:
                 current_url, current_pinned, current_host = _validate_single_url(redirect_target)
@@ -153,6 +198,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                     "status": "error",
                     "target_url": current_url,
                     "error": "Favicon exceeds maximum allowed size (1 MB)",
+                    "tls_verified": tls_verified,
                 }
 
             if not data:
@@ -160,6 +206,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                     "status": "error",
                     "target_url": current_url,
                     "error": "Empty response received (0 bytes)",
+                    "tls_verified": tls_verified,
                 }
 
             b64_encoded = codecs.encode(data, "base64")
@@ -175,6 +222,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "hostname": urllib.parse.urlparse(current_url).hostname,
                 "content_type": content_type,
                 "size_bytes": len(data),
+                "tls_verified": tls_verified,
+                "tls_error": tls_error,
                 "shodan_hash": shodan_mmh3,
                 "md5": md5_hash,
                 "sha256": sha256_hash,
@@ -189,6 +238,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "status": "error",
             "target_url": current_url,
             "error": f"Exceeded maximum redirect limit ({MAX_REDIRECTS})",
+            "tls_verified": tls_verified,
         }
 
     except urllib.error.HTTPError as exc:
@@ -196,10 +246,12 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "status": "error",
             "target_url": current_url,
             "error": f"HTTP {exc.code}: {exc.reason}",
+            "tls_verified": tls_verified,
         }
     except Exception as exc:
         return {
             "status": "error",
             "target_url": current_url,
             "error": str(exc),
+            "tls_verified": tls_verified,
         }

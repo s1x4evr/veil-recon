@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import tempfile
@@ -99,6 +100,32 @@ def read_limited_response(resp, max_bytes: int = DEFAULT_MAX_HTTP_BYTES) -> byte
     if len(raw) > max_bytes:
         raise ValueError(f"Upstream HTTP response exceeded maximum size ({max_bytes} bytes)")
     return raw
+
+
+def has_global_ipv6() -> bool:
+    """EP-01: True если у контейнера есть непетлевой (global) IPv6-адрес.
+
+    Без него любой IPv6-pin даёт мгновенный «Couldn't connect after 0 ms»,
+    который в отчётах выглядит как «сервис лежит».
+    """
+    try:
+        with open("/proc/net/if_inet6", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                # fields: address prefix length scope flags interface
+                if len(parts) >= 4 and parts[2] == "00":
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def order_pins(public_ips: list[str]) -> list[str]:
+    """EP-01: IPv4 первыми — IPv6-pin при отсутствии IPv6-egress даёт
+    мгновенный «Couldn't connect», поэтому он всегда идёт последним."""
+    v4 = [ip for ip in public_ips if ipaddress.ip_address(ip).version == 4]
+    v6 = [ip for ip in public_ips if ipaddress.ip_address(ip).version == 6]
+    return v4 + v6
 
 
 def success(

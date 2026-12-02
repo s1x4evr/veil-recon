@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 from bs4 import BeautifulSoup  # type: ignore[import-not-found]
 
+from wrappers.common import order_pins
 from wrappers.validation import ValidationError, parse_and_validate_url
 
 DEFAULT_TIMEOUT = 15
@@ -131,9 +132,18 @@ class _StopRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _fetch_pinned(url: str, timeout: int) -> tuple[str, str, str | None]:
+def _fetch_pinned(
+    url: str,
+    timeout: int,
+    insecure: bool = False,
+) -> tuple[str, str, str | None]:
     norm_url, _, _, public_ips = parse_and_validate_url(url)
-    pinned_url, host_header = _pin_url(norm_url, public_ips[0])
+    # HA-01: pin выбирается с приоритетом IPv4 — при отсутствии IPv6-egress
+    # AAAA-пин даёт мгновенный отказ, который читается как «сайт лежит».
+    ordered = order_pins(public_ips)
+    if not ordered:
+        raise ValidationError("Host has no validated public IP addresses")
+    pinned_url, host_header = _pin_url(norm_url, ordered[0])
 
     req = urllib.request.Request(
         pinned_url,
@@ -143,7 +153,11 @@ def _fetch_pinned(url: str, timeout: int) -> tuple[str, str, str | None]:
         },
     )
     ctx = ssl.create_default_context()
+    # HA-02: pinned_url использует IP-литерал, поэтому имя хоста не сверяется;
+    # цепочка сертификата проверяется, пока insecure не включён.
     ctx.check_hostname = False
+    if insecure:
+        ctx.verify_mode = ssl.CERT_NONE
     opener = urllib.request.build_opener(_StopRedirect, urllib.request.HTTPSHandler(context=ctx))
 
     try:
@@ -159,12 +173,47 @@ def _fetch_pinned(url: str, timeout: int) -> tuple[str, str, str | None]:
         raise
 
 
+def _tls_verification_error(exc: Exception) -> str | None:
+    """HA-02: причина, если ошибка вызвана проверкой сертификата, иначе None."""
+    candidates = [exc, getattr(exc, "reason", None)]
+    for candidate in candidates:
+        if isinstance(candidate, ssl.SSLCertVerificationError):
+            message = (
+                getattr(candidate, "verify_message", None)
+                or getattr(candidate, "reason", None)
+                or candidate.strerror
+                or str(candidate)
+            )
+            return str(message)
+        if isinstance(candidate, ssl.SSLError):
+            text = str(candidate)
+            if "certificate" in text.lower() or "CERT_" in text.upper():
+                return text
+    return None
+
+
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     current_url = args[0]
+    insecure = False
+    tls_verified = True
+    tls_error: str | None = None
 
     try:
         for _ in range(MAX_REDIRECTS + 1):
-            raw, content_type, redirect_url = _fetch_pinned(current_url, timeout=timeout)
+            try:
+                raw, content_type, redirect_url = _fetch_pinned(current_url, timeout=timeout, insecure=insecure)
+            except (ssl.SSLError, urllib.error.URLError) as tls_exc:
+                reason = _tls_verification_error(tls_exc) if not insecure else None
+                if reason is None:
+                    raise
+                # HA-02: self-signed / просроченный сертификат — контент всё
+                # равно забирается, но результат помечается tls_verified: false.
+                # SSRF-валидация и IP-pinning при этом не ослабляются.
+                insecure = True
+                tls_verified = False
+                tls_error = reason
+                continue
+
             if redirect_url:
                 current_url = redirect_url
                 continue
@@ -173,16 +222,24 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             res["status"] = "success"
             res["target_url"] = current_url
             res["content_type"] = content_type
+            res["tls_verified"] = tls_verified
+            res["tls_error"] = tls_error
             return res
 
         return {
             "status": "error",
             "target_url": current_url,
             "error": f"Exceeded maximum redirect limit ({MAX_REDIRECTS})",
+            "tls_verified": tls_verified,
         }
     except ValidationError as exc:
-        return {"status": "error", "target_url": current_url, "error": str(exc)}
+        return {"status": "error", "target_url": current_url, "error": str(exc), "tls_verified": tls_verified}
     except urllib.error.HTTPError as exc:
-        return {"status": "error", "target_url": current_url, "error": f"HTTP {exc.code}: {exc.reason}"}
+        return {
+            "status": "error",
+            "target_url": current_url,
+            "error": f"HTTP {exc.code}: {exc.reason}",
+            "tls_verified": tls_verified,
+        }
     except Exception as exc:
-        return {"status": "error", "target_url": current_url, "error": str(exc)}
+        return {"status": "error", "target_url": current_url, "error": str(exc), "tls_verified": tls_verified}

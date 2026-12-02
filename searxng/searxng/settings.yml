@@ -43,11 +43,6 @@ engines:
     request_interval: 1.5
     disabled: false
 
-  - name: yahoo
-    engine: yahoo
-    request_interval: 1.5
-    disabled: false
-
   - name: seznam
     engine: seznam
     request_interval: 2.0
@@ -60,6 +55,13 @@ engines:
     disabled: false
 
   # === Отключаем проблемные бэкенды ===
+  # SX-05: yahoo стабильно выбивается в outgoing timeout (request_timeout 10s)
+  # и тормозит весь запрос к /search — в бою web_search возвращал пустой или
+  # обрезанный ответ вместо результатов.
+  - name: yahoo
+    engine: yahoo
+    disabled: true
+
   - name: duckduckgo
     engine: duckduckgo
     disabled: true

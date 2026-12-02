@@ -15,7 +15,7 @@ from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
-from wrappers.common import BASE_DIR
+from wrappers.common import BASE_DIR, atomic_write_json
 from wrappers.executor import execute, sanitize_args
 
 
@@ -30,7 +30,7 @@ RETENTION_SWEEP_INTERVAL_SECONDS = 300
 # завершившийся скан (nmap/naabu/subfinder) просто по старому mtime.
 ACTIVE_JOB_STATUSES = ("queued", "starting", "running")
 
-TERMINAL_JOB_STATUSES = ("finished", "partial", "error")
+TERMINAL_JOB_STATUSES = ("finished", "partial", "error", "success")
 
 
 @dataclass
@@ -197,6 +197,27 @@ class JobManager:
             timezone.utc
         ).isoformat()
 
+    @staticmethod
+    def _job_file(job_id: str):
+        return BASE_DIR / "jobs" / f"{job_id}.json"
+
+    def _persist(self, job: Job) -> None:
+        """JR-02: job-файл пишется сразу при submit.
+
+        Пока состояние жило только в памяти процесса API, любой GET /jobs/<id>
+        между submit() и началом воркера (и любой запрос после рестарта
+        контейнера) отдавал «Job not found», а агент терял результат дорогого
+        скана. Пароль в args не попадает: файл пишется через sanitize_args.
+        """
+        try:
+            atomic_write_json(
+                self._job_file(job.job_id),
+                self.serialize(job),
+            )
+        except OSError:
+            # Персистентность — не причина ронять очередь.
+            pass
+
     # --------------------------------------------------
     # Submit
     # --------------------------------------------------
@@ -231,8 +252,12 @@ class JobManager:
                 )
 
             raise RuntimeError(
-                "Scanner job queue is full"
+                "Scanner job queue is full "
+                f"(capacity {self.queue.maxsize}). Retry after a running job "
+                "finishes; job_status of an already accepted job still works."
             ) from exc
+
+        self._persist(job)
 
         return job
 
@@ -304,6 +329,7 @@ class JobManager:
                                 f"{exc}"
                             ),
                         }
+                        self._persist(job)
 
             finally:
                 self.queue.task_done()
@@ -329,6 +355,8 @@ class JobManager:
             job.status = "running"
             job.started_at = self._now()
 
+        self._persist(job)
+
         try:
 
             result = execute(
@@ -350,6 +378,8 @@ class JobManager:
 
                 job.finished_at = self._now()
 
+            self._persist(job)
+
         except Exception as exc:
 
             with self.lock:
@@ -363,3 +393,5 @@ class JobManager:
                 }
 
                 job.finished_at = self._now()
+
+            self._persist(job)

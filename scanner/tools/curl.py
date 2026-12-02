@@ -6,7 +6,9 @@ from __future__ import annotations
 import ipaddress
 import re
 from subprocess import run
+from typing import Any
 
+from wrappers.common import has_global_ipv6, order_pins
 from wrappers.validation import (
     ValidationError,
     parse_and_validate_url,
@@ -58,8 +60,9 @@ def _is_ip_literal(hostname: str) -> bool:
 
 
 def _format_resolve_ip(value: str) -> str:
-    ip_obj = ipaddress.ip_address(value)
-    return f"[{value}]" if ip_obj.version == 6 else value
+    # CU-03: в аргументе `--resolve host:port:addr` адрес пишется без квадратных
+    # скобок — скобки допустимы только в URI.
+    return str(ipaddress.ip_address(value))
 
 
 def validate(args: list) -> tuple[str, bool, list[str]]:
@@ -110,7 +113,7 @@ def validate(args: list) -> tuple[str, bool, list[str]]:
 def execute(
     args: list | tuple,
     timeout: int = 30,
-) -> dict[str, str | int]:
+) -> dict[str, Any]:
     if isinstance(args, tuple) and len(args) == 3:
         url, is_head, headers = args
     else:
@@ -147,13 +150,35 @@ def execute(
         if not public_ips:
             raise ValidationError("Host has no validated public IP addresses")
 
-        for ip in public_ips:
-            command.extend(
-                [
-                    "--resolve",
-                    f"{hostname}:{port}:{_format_resolve_ip(ip)}",
-                ]
-            )
+        ordered = order_pins(public_ips)
+        if not has_global_ipv6():
+            v4_only = [ip for ip in ordered if ipaddress.ip_address(ip).version == 4]
+            if not v4_only:
+                # CU-03: единственные валидированные адреса — AAAA, а IPv6-egress
+                # в контейнере нет. Честный отказ лучше мгновенной curl-ошибки.
+                return {
+                    "status": "error",
+                    "error": (
+                        "Target resolves only to IPv6 (AAAA) addresses but this scanner "
+                        "container has no global IPv6 egress — the request cannot be "
+                        "pinned. Re-run against an IPv4-reachable host or enable IPv6 "
+                        "on the vpn-gate_vpn-egress contour."
+                    ),
+                    "error_code": "no_ipv6_egress",
+                    "pinned_addresses": ordered,
+                }
+            ordered = v4_only
+
+        # CU-03: curl хранит --resolve по паре host:port и НЕСКОЛЬКО флагов
+        # --resolve для одной пары перезаписывают друг друга (работает только
+        # последний). Поэтому все адреса отдаются одним аргументом через
+        # запятую — curl перебирает их сам.
+        command.extend(["--resolve", f"{hostname}:{port}:{','.join(_format_resolve_ip(ip) for ip in ordered)}"])
+        resolve_arg = command[-1]
+    else:
+        resolve_arg = None
+
+    command.extend(["--connect-timeout", str(max(1, min(timeout, 15)))])
 
     command.append(url)
 
@@ -170,15 +195,24 @@ def execute(
     if truncated:
         stdout = stdout[:MAX_RESPONSE_BYTES]
 
-    payload: dict[str, str | int | bool] = {
+    payload: dict[str, Any] = {
         "returncode": result.returncode,
         "stdout": stdout,
         "stderr": result.stderr,
         "truncated": truncated,
+        "pinned_addresses": public_ips if not _is_ip_literal(hostname) else [hostname],
+        "resolve": resolve_arg,
     }
 
     # CU-02: `--fail` swallows the body, so an empty stdout must not look like "no content".
     if result.returncode != 0:
         payload["error"] = (result.stderr or "").strip() or f"curl exited with code {result.returncode}"
+        if result.returncode == 7:
+            payload["hint"] = (
+                "curl could not establish the TCP connection to the pinned address(es). "
+                "Check the egress profile (gateway_profiles / no_WARP) and whether the "
+                "pinned port is actually open (naabu/nmap quick) before concluding the "
+                "service is down."
+            )
 
     return payload
