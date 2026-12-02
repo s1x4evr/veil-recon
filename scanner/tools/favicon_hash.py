@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import http.client
+import io
 import ipaddress
+import re
 import ssl
 import urllib.error
 import urllib.parse
-import urllib.request
 # mmh3 ставится только в контейнерный venv (requirements.txt) — на хосте его нет.
 import mmh3  # type: ignore[import-not-found]
 
+from wrappers.common import PinnedHTTPSConnection
 from wrappers.validation import (
     ValidationError,
     check_target,
@@ -37,7 +40,15 @@ def _validate_single_url(raw_target: str) -> tuple[str, str, str]:
     берётся https.
     """
     target = raw_target.strip()
-    if not target.startswith(("http://", "https://")):
+    # FH-01: схема сохраняется как есть — явный `http://` НЕ поднимается до
+    # `https://` (иначе фавикон хоста, живущего только на 80/tcp, становится
+    # недостижимым, а отчёт теряет реальный результат). Без схемы по умолчанию
+    # берётся https; регистр схемы нормализуется, чтобы HTTP://host не
+    # превращалось в «https://HTTP://host».
+    scheme_match = re.match(r"^(https?)://(.*)$", target, re.IGNORECASE | re.DOTALL)
+    if scheme_match:
+        target = f"{scheme_match.group(1).lower()}://{scheme_match.group(2)}"
+    else:
         target = f"https://{target}"
 
     parsed = urllib.parse.urlparse(target)
@@ -94,42 +105,72 @@ def _fetch_url(
     timeout: int,
     insecure: bool = False,
 ) -> tuple[bytes, str, str | None]:
-    """Fetch pinned URL without auto-redirects."""
+    """Fetch pinned URL without auto-redirects.
+
+    FH-03: TLS-идентичность (SNI + сверка сертификата с hostname) держится на
+    настоящем имени хоста, а TCP-connect идёт на валидированный pinned IP.
+    Прежний пиннинг через URL с IP-литералом не отправлял SNI вовсе
+    (server_hostname=None при check_hostname=False), и узел с обязательным SNI
+    (Caddy/nginx vhost) обрывал handshake ещё до FH-02 fallback.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValidationError(f"Invalid target URL: {url}")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    target_ip = urllib.parse.urlsplit(pinned_url).hostname
+    if not target_ip:
+        raise ValidationError(f"Pinned target has no IP literal: {pinned_url}")
+
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        # Host и SNI несут настоящее имя — иначе виртуальный хост не может
+        # выбрать сертификат, хотя соединение идёт на pinned IP.
         "Host": host_header,
+        "Connection": "close",
     }
 
-    ctx = ssl.create_default_context()
-    if insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        # FH-02: insecure-проход отключает только проверку цепочки; проверка
+        # имени и SNI остаются включёнными на обоих проходах.
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        conn = PinnedHTTPSConnection(hostname, port, pinned_ip=target_ip, timeout=timeout, context=ctx)
     else:
-        # FH-02: pinned_url использует IP-литерал, поэтому имя хоста не сверяется;
-        # цепочка сертификата при этом проверяется полностью.
-        ctx.check_hostname = False  # pinned_url uses IP literal; certificate chain is still verified
-
-    req = urllib.request.Request(pinned_url, headers=headers)
-
-    class _StopRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    opener = urllib.request.build_opener(_StopRedirect, urllib.request.HTTPSHandler(context=ctx))
+        literal = f"[{target_ip}]" if ipaddress.ip_address(target_ip).version == 6 else target_ip
+        conn = http.client.HTTPConnection(literal, port, timeout=timeout)
 
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            content_type = resp.headers.get("Content-Type", "")
-            data = resp.read(MAX_FAVICON_SIZE + 1)
-            return data, content_type, None
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            location = exc.headers.get("Location")
-            if location:
-                next_url = urllib.parse.urljoin(url, location)
-                return b"", "", next_url
-        raise
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        reason = resp.reason or ""
+        location = resp.getheader("Location")
+        content_type = resp.getheader("Content-Type", "")
+        headers_map = resp.headers
+        data = resp.read(MAX_FAVICON_SIZE + 1)
+    finally:
+        conn.close()
+
+    # Схема меняется только здесь — по реальному 3xx от сервера (FH-01).
+    if 300 <= status < 400:
+        if location:
+            return b"", "", urllib.parse.urljoin(url, location)
+        raise urllib.error.HTTPError(url, status, reason, headers_map, io.BytesIO(data))
+
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, reason, headers_map, io.BytesIO(data))
+
+    return data, content_type, None
 
 
 def _tls_verification_error(exc: Exception) -> str | None:

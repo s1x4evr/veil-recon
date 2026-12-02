@@ -7,6 +7,7 @@ import ssl
 import urllib.error
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import ipaddress
 import json
@@ -1878,15 +1879,15 @@ class _ArtifactHandler(BaseHTTPRequestHandler):
     """Минимальный узел-мишень: отдаёт HTML с meta generator, логирует путь."""
 
     requests: list[str] = []
+    body = b'<html><head><meta name="generator" content="Caddy 2"></head><body>ok</body></html>'
 
     def do_GET(self):
         type(self).requests.append(self.path)
-        body = b'<html><head><meta name="generator" content="Caddy 2"></head><body>ok</body></html>'
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(self.body)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(self.body)
 
     def log_message(self, format, *args):  # noqa: A002 — сигнатура базового класса
         pass
@@ -2019,3 +2020,63 @@ def test_batch6_pinned_https_connection_requires_ip_literal():
     assert conn.pinned_ip == "93.184.216.34"
     assert conn.host == "example.com"
     assert conn.port == 8443
+
+
+# --- Batch 7: favicon_hash должен держать SNI и схему (FH-01/FH-02/FH-03) ---
+
+# Минимальный валидный ICO-подобный payload для хэш-сверки.
+_ICO_BYTES = b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03com\x00\x00\x01\x00\x05"
+
+
+def test_batch7_favicon_hash_sends_sni_when_pinned_to_ip(tmp_path, monkeypatch):
+    """FH-03: favicon_hash обязан работать на узле с обязательным SNI (Caddy).
+
+    Прежний пиннинг через URL с IP-литералом + check_hostname=False не
+    отправлял SNI вовсе: сервер сверяет сертификат по hostname, а не по IP.
+    """
+    cert, key = _self_signed_cert(tmp_path, SNI_HOST)
+    sni_seen: list = []
+    handler = type("SniFaviconTarget", (_ArtifactHandler,), {"requests": [], "body": _ICO_BYTES})
+    srv, thread = _start_target(handler, cert=cert, key=key, require_sni=SNI_HOST, sni_seen=sni_seen)
+    port = srv.server_address[1]
+
+    try:
+        monkeypatch.setattr(favicon_hash, "check_target", lambda host: (True, ["127.0.0.1"], ""))
+        res = favicon_hash.execute([f"https://{SNI_HOST}:{port}/favicon.ico"], timeout=10)
+    finally:
+        _stop(srv, thread)
+
+    assert sni_seen, "клиент не отправил SNI вовсе"
+    assert set(sni_seen) == {SNI_HOST}, f"SNI отправлен неверно: {sni_seen}"
+    assert res["status"] == "success", res.get("error")
+    # self-signed цепочка → FH-02 fallback, но находка (и хэши) сохраняются
+    assert res["tls_verified"] is False
+    assert res["sha256"] == hashlib.sha256(_ICO_BYTES).hexdigest()
+
+
+def test_batch7_favicon_hash_keeps_http_scheme_end_to_end(monkeypatch):
+    """FH-01: явный http:// доходит как есть — мишень видит GET, а не ClientHello."""
+    handler = type("PlainFaviconTarget", (_ArtifactHandler,), {"requests": [], "body": _ICO_BYTES})
+    srv, thread = _start_target(handler)
+    port = srv.server_address[1]
+
+    try:
+        monkeypatch.setattr(favicon_hash, "check_target", lambda host: (True, ["127.0.0.1"], ""))
+        res = favicon_hash.execute([f"http://127.0.0.1:{port}/favicon.ico"], timeout=10)
+    finally:
+        _stop(srv, thread)
+
+    assert res["status"] == "success", res.get("error")
+    assert res["target_url"].startswith("http://"), res["target_url"]
+    assert res["sha256"] == hashlib.sha256(_ICO_BYTES).hexdigest()
+    assert handler.requests == ["/favicon.ico"]
+
+
+def test_batch7_favicon_hash_normalizes_scheme_case(monkeypatch):
+    """FH-01: HTTP://host не должен превращаться в «https://HTTP://host»."""
+    monkeypatch.setattr(favicon_hash, "check_target", lambda host: (True, ["93.184.216.34"], ""))
+    normalized, pinned, host_header = favicon_hash._validate_single_url("HTTP://example.com")
+
+    assert normalized == "http://example.com/favicon.ico"
+    assert pinned == "http://93.184.216.34/favicon.ico"
+    assert host_header == "example.com"
