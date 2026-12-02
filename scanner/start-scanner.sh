@@ -72,7 +72,14 @@ echo "[scanner-init] resulting routes:"
 ip route
 
 # ------------------------------------------------------------
-# Working directories (created while still root, then handed to uid 1001)
+# Working directories
+#
+# SC-31: в compose cap_drop: ALL + cap_add без DAC_OVERRIDE, поэтому «root» внутри
+# контейнера не имеет CAP_DAC_OVERRIDE и не может писать в каталоги, принадлежащие
+# uid 1001. На уже инициализированном volume (переиспользование ./data между
+# перезапусками) прежний `mkdir -p` по подкаталогам $DATA_DIR падал с EACCES и ронял
+# весь старт по `set -e`. Поэтому root-этап выполняется ТОЛЬКО когда каталог ещё не
+# принадлежит scanner; иначе всё создаётся после setpriv от имени scanner.
 # ------------------------------------------------------------
 
 DATA_DIR="${SCANNER_DATA_DIR:-/opt/data/scanner}"
@@ -82,19 +89,32 @@ SCANNER_GID="$(id -g scanner)"
 UPLOADS_DIR=/opt/data/uploads
 
 # SC-08/HM-05: каталоги нужны API и detached-worker'ам; `repos` — целевой корень
-# gitleaks (allowlist в wrappers/validation.py). Каталог создаёт root, затем
-# chown отдаёт их пользователю scanner (в compose добавлен CAP_CHOWN).
-mkdir -p \
-    "$DATA_DIR" \
-    "$DATA_DIR/jobs" \
-    "$DATA_DIR/locks" \
-    "$DATA_DIR/logs" \
-    "$DATA_DIR/emails" \
-    "$DATA_DIR/repos" \
-    "$SCANNER_HOME"
+# gitleaks (allowlist в wrappers/validation.py). `repos` создаётся и после setpriv —
+# без него gitleaks не принимает цели (SC-31: root-этап теперь условный).
+DATA_OWNER="$(stat -c '%u:%g' "$DATA_DIR" 2>/dev/null || true)"
 
-if ! chown -R "$SCANNER_UID:$SCANNER_GID" "$DATA_DIR"; then
-    echo "[scanner-init] WARN: cannot chown $DATA_DIR to $SCANNER_UID:$SCANNER_GID (missing CAP_CHOWN?)"
+if [ "$DATA_OWNER" = "$SCANNER_UID:$SCANNER_GID" ]; then
+    echo "[scanner-init] $DATA_DIR already owned by $SCANNER_UID:$SCANNER_GID — skipping root mkdir/chown"
+    echo "[scanner-init] subdirs (jobs/locks/logs/emails/repos/home) are created after setpriv as scanner"
+else
+    if [ -n "$DATA_OWNER" ]; then
+        echo "[scanner-init] $DATA_DIR exists but owned by $DATA_OWNER (expected $SCANNER_UID:$SCANNER_GID) — taking ownership"
+    else
+        echo "[scanner-init] $DATA_DIR does not exist — creating it as root"
+    fi
+
+    mkdir -p \
+        "$DATA_DIR" \
+        "$DATA_DIR/jobs" \
+        "$DATA_DIR/locks" \
+        "$DATA_DIR/logs" \
+        "$DATA_DIR/emails" \
+        "$DATA_DIR/repos" \
+        "$SCANNER_HOME"
+
+    if ! chown -R "$SCANNER_UID:$SCANNER_GID" "$DATA_DIR"; then
+        echo "[scanner-init] WARN: cannot chown $DATA_DIR to $SCANNER_UID:$SCANNER_GID (missing CAP_CHOWN?)"
+    fi
 fi
 
 # HM-05: /opt/data/uploads — общий volume с hermes (uid 10000) и scanner (uid 1001).
@@ -144,6 +164,7 @@ exec setpriv \
 set -euo pipefail
 
 mkdir -p \
+    "$HOME" \
     "$HOME/.config" \
     "$HOME/.cache" \
     "$SCANNER_DATA_DIR/jobs" \

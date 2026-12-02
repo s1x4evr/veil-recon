@@ -9,7 +9,7 @@ inputs:
   ip:
     type: ipv4
     required: true
-    example: "34.41.139.193"
+    example: "198.51.100.10"
   force_deep:
     type: boolean
     default: false

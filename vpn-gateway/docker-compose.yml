@@ -49,7 +49,10 @@ services:
       - VPN_MTU=1280
       - VPN_CHECK_INTERVAL=5
       - VPN_FAIL_THRESHOLD=2
-      - VPN_DEFAULT_PROFILE=01_awg_fr.conf
+      # VG-12: стартовый профиль задаёт оператор в vpn-gateway/.env (VPN_DEFAULT_PROFILE=…);
+      # в compose имя не зафиксировано. Пустое значение = демон берёт сохранённый
+      # state.active_profile, иначе profiles[0] (см. app/vpn_daemon.py).
+      - VPN_DEFAULT_PROFILE=${VPN_DEFAULT_PROFILE:-}
       - VPN_PROFILES_DIR=/etc/amnezia/profiles
       - VPN_STATE_FILE=/var/lib/amnezia/state.json
       # VG-09/VG-14: probe-параметры задаются здесь, код читает их из env

@@ -106,7 +106,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         if not services:
             result["egress_hint"] = (
                 "No open services captured; non-HTTP ports (SMTP/25, SMB/445, custom TCP) "
-                "require a no_WARP gateway profile (06_awg_swe_no_WARP.conf)."
+                "require a no_WARP gateway profile (resolve via gateway_profiles)."
             )
         return result
 

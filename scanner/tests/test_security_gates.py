@@ -136,20 +136,20 @@ def test_vpn_ctl_requires_api_token_and_confirmation_for_mutations(tmp_path: Pat
         assert vpn_ctl.validate(["list"]) == ["list"]
 
         with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info:
-            vpn_ctl.validate(["switch", "01_awg_fr.conf"])
+            vpn_ctl.validate(["switch", "01_exit_warp.conf"])
 
         token = exc_info.value.token
         assert token and token.startswith("CNF-")
 
         with pytest.raises(ValidationError, match="Invalid or expired"):
-            vpn_ctl.validate(["switch", "02_awg_de.conf", "--confirm-token", token])
+            vpn_ctl.validate(["switch", "02_exit_alt.conf", "--confirm-token", token])
 
-        assert vpn_ctl.validate(["switch", "01_awg_fr.conf", "--confirm-token", token]) == [
+        assert vpn_ctl.validate(["switch", "01_exit_warp.conf", "--confirm-token", token]) == [
             "switch",
-            "01_awg_fr.conf",
+            "01_exit_warp.conf",
         ]
         with pytest.raises(ValidationError, match="Invalid or expired"):
-            vpn_ctl.validate(["switch", "01_awg_fr.conf", "--confirm-token", token])
+            vpn_ctl.validate(["switch", "01_exit_warp.conf", "--confirm-token", token])
 
 
 # ==============================================================================

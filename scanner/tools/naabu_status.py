@@ -94,7 +94,7 @@ def execute(args: list, timeout: int = 10) -> dict:
         if len(ports) > 50:
             result["warning"] = (
                 "High open-port count (>50): likely Cloudflare WARP early SYN-ACK or SYN reflector; "
-                "re-verify on a no_WARP gateway profile (06_awg_swe_no_WARP.conf)."
+                "re-verify on a no_WARP gateway profile (resolve via gateway_profiles)."
             )
         return result
 

@@ -46,11 +46,7 @@ def execute(args: list, timeout: int = 35) -> dict:
     ip_formatted = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
     target_str = f"{ip_formatted}:{port}"
 
-    bin_to_use = (
-        BIN_PATH
-        if os.path.exists(BIN_PATH)
-        else (FALLBACK_BIN if os.path.exists(FALLBACK_BIN) else None)
-    )
+    bin_to_use = BIN_PATH if os.path.exists(BIN_PATH) else (FALLBACK_BIN if os.path.exists(FALLBACK_BIN) else None)
     if not bin_to_use:
         return {
             "status": "error",
@@ -59,7 +55,10 @@ def execute(args: list, timeout: int = 35) -> dict:
             "error": f"JARM binary missing: {BIN_PATH}",
         }
 
-    cmd = [bin_to_use, "-r", "0", "-q", target_str]
+    # -r 2: два повторных прогона на сбойный проба — одиночные обрывы JARM после
+    # активного сканирования портов (rate-limit/дроп burst'а) перестают быть финальным
+    # «failed» и не провоцируют ложный NOT TESTABLE.
+    cmd = [bin_to_use, "-r", "2", "-q", target_str]
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
