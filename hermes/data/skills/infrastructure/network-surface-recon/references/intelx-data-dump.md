@@ -12,7 +12,7 @@ Class rules for public data dumps (worked example: `data.intelx.io/saverudata/` 
 ## Interaction rules (do / do not)
 
 - ✅ **OK:** enumerate the file tree (`saverudata.info/...`), verify TLS/cert, headers/HSTS, note the download mechanism.
-- ✅ **OK (self-check):** query ONLY your own addresses (e.g. `ump@aoumz.ru`) against downloaded files or the public catalog, to see whether your organisation's addresses appear in a public leak.
+- ✅ **OK (self-check):** query ONLY your own addresses (e.g. `ops@example.org`) against downloaded files or the public catalog, to see whether your organisation's addresses appear in a public leak.
 - ✅ **OK (infrastructure pivoting via Censys):** when IntelX API search is unavailable, pivot on exposed dump-mirror TLS certificates, hostnames, or favicon hashes via `api_limits(args=[])` → `censys_search(query="services.tls.certificates.leaf.subject.common_name:saverudata.info")` (1 credit; cached responses with `"cached": true` are `HISTORICAL`).
 - ✅ **OK (with key):** IntelX API search (`/intel/search?term=email@domain`) — requires a paid **IntelX subscription key**, which this deployment has no access to. Without a key, API querying is unavailable.
 - ❌ **Forbidden:** mass-downloading a dump and re-distributing or extracting third-party personal records (borrower PII; 152-ФЗ exposure risk); targeted extraction of individuals' records for verification.

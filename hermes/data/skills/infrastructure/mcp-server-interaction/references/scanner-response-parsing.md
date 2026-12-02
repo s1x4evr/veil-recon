@@ -1,4 +1,4 @@
-# Scanner MCP — JSON Response Shapes (fix×8)
+# Scanner MCP — JSON Response Shapes 
 
 Every `tools/call` response wraps the tool's JSON output as a serialized string in `result.content[0].text` (and/or `result.structuredContent`).
 

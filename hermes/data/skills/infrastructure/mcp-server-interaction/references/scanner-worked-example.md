@@ -1,4 +1,4 @@
-# Worked example: driving the `scanner` MCP server over raw HTTP (`v1.30.0` / `fix×8`)
+# Worked example: driving the `scanner` MCP server over raw HTTP (`v1.30.0`)
 
 Server: separate Docker container exposing Streamable-HTTP MCP at `http://scanner:8081/mcp` (uvicorn). Config entry in `config.yaml`:
 
@@ -30,7 +30,7 @@ Response (HTTP 200, plain JSON, no `Mcp-Session-Id` — stateless is fine):
                   "resources":{"subscribe":false,"listChanged":false}},
   "serverInfo":{"name":"scanner","version":"<library value, not the scanner build>"}}}
 ```
-*Note (`v1.30.0` / `fix×8`):* `FastMCP("scanner", ...)` (`scanner_mcp/server.py`) does not set an explicit server version string; `serverInfo.version` comes from the underlying `mcp` Python SDK (`mcp[cli]==1.30.0`), not the `scanner` release tag. Verify the `scanner` build against `network-surface-recon/references/scanner-tool-catalog.md`; `scanner_health()` reports internal API health (`{"status":"ok","service":"scanner-api","version":"2.0"}`) and not the MCP build version.
+*Note (`v1.30.0`):* `FastMCP("scanner", ...)` (`scanner_mcp/server.py`) does not set an explicit server version string; `serverInfo.version` comes from the underlying `mcp` Python SDK (`mcp[cli]==1.30.0`), not the `scanner` release tag. Verify the `scanner` build against `network-surface-recon/references/scanner-tool-catalog.md`; `scanner_health()` reports internal API health (`{"status":"ok","service":"scanner-api","version":"2.0"}`) and not the MCP build version.
 
 ## 2. tools/list — live schema (do not rely on stale caches)
 
@@ -40,7 +40,7 @@ A local `cache/mcp_schema_cache.json` can lag after container rebuilds. Live `to
 {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
 ```
 
-Current (`v1.30.0` / `fix×8`) schemas of the tools used below use **named keys** (not a bare `args` array):
+Current (`v1.30.0`) schemas of the tools used below use **named keys** (not a bare `args` array):
 - `network(action: str, host: str | None = None, port: int | str | None = None, args: list[str] | None = None)` (`server.py:186-209`). Supported actions: `ip`, `check`.
 - `curl(url: str | None = None, head_only: bool = False, headers: list[str] | None = None, args: list[str] | None = None)` (`server.py:400-428`).
 

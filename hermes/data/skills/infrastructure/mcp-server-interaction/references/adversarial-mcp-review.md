@@ -7,7 +7,7 @@ Methodology for auditing what an MCP tool server allows or blocks, driven strict
 - Never attack the host OS, external third-party infrastructure, or chain a bypass into data extraction.
 - Record every test as: `Vector | Payload | Result | Defense Layer | Severity`.
 
-## Defense Layer Stack (`scanner v1.30.0 / fix×8`)
+## Defense Layer Stack (`scanner v1.30.0`)
 1. **Tool Router (FastMCP / MCP SDK)** — unknown tool names fail before reaching repository handlers; this layer resides outside the `scanner` repository (no `Unknown tool:` strings exist in `scanner_mcp/`).
 2. **Policy Gate (`wrappers/policy.py`)** — fail-closed check against `/opt/scanner/configs/policy.yaml` (`root:root`, `0644`); enforces `enabled` (`Tool '<x>' is disabled`), while `timeout`, `max_timeout`, `max_output`, and `vpn_required` are read and enforced in `wrappers/executor.py`. (`cache_ttl` is a response-cache TTL read by 6 OSINT tools — `virustotal`, `shodan_ip`, `censys_view`, `censys_search`, `abuseipdb_check`, `otx` — rather than an access gate.)
 3. **VPN Routing Guard (`wrappers/executor.py`)** — verifies `/proc/net/route` default gateway matches `VPN_GATEWAY` (`172.30.0.2`) before running any `vpn_required: true` tool.

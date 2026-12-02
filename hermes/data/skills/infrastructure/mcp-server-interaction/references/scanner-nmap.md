@@ -1,8 +1,8 @@
-# Driving the `scanner` `nmap` Tool (fix×8)
+# Driving the `scanner` `nmap` Tool 
 
 ## 1. Egress Prerequisite (no-WARP window)
 Before running **any** `nmap` profile:
-1. Inform the operator of the target IP, profile, and the temporary switch to the **no-WARP egress profile**. Resolve its name at runtime — `gateway_profiles()` is the only source of truth; profile names are operator-owned and change without notice (see `../../network-surface-recon/references/vpn-gateway-inventory.md`).
+1. Inform the operator of the target IP, profile, and the temporary switch to the **no-WARP egress profile**. Resolve its name at runtime — `gateway_profiles()` is the only source of truth; profile names are operator-owned and change without notice (see `../../network-surface-recon/references/egress-and-vpn-ops.md`).
 2. Call `gateway_switch(profile="<no-WARP profile from gateway_profiles()>")`, verify via `gateway_status` and `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` (`warp=off`).
 3. Run `nmap` and poll `nmap_status(job_id=...)` until `"finished"` or `"error"`.
 4. Always restore `gateway_switch(profile="<WARP-masked baseline profile>")` afterwards and verify `warp=on`. If `VPN_DEFAULT_PROFILE` in `vpn-gateway/docker-compose.yml` names a profile that is absent from `gateway_profiles()`, the baseline is **not** guaranteed after a restart — say so in the report instead of claiming "baseline restored".

@@ -59,7 +59,7 @@ For each distinct `src_ip`:
 
 ## 5. IoC extraction
 From `message` and `sid` (defanged before use):
-- **DNS domains**: `timeget[.]online`, `ticketsbrand[.]com`, regex `[a-z0-9.-]+\.[a-z]{2,5}` \u2192 `domain[.]tld`.
+- **DNS domains**: `example[.]online`, `example[.]com`, regex `[a-z0-9.-]+\.[a-z]{2,5}` \u2192 `domain[.]tld`.
   Capture APT/agency naming in messages too (campaign fingerprint).
 - **AV/AV tags**: `Kaspersky: malware` \u2192 **CONFIRMED** IoC.
 - **Counters/pixels**: Yandex counter (`ym(<id>, 'init', ...)`), GA/GTM \u2192 operator anchor

@@ -34,7 +34,7 @@ Ops/diagnostics for a Hermes Agent deployed on its own VPS (as opposed to the bu
 - **Volumes:** `./data:/opt/data` plus the external named volume `osint-uploads:/opt/data/uploads` (HM-05) — one and the same volume is mounted into `scanner` at the same path; `exiftool`/`gitleaks` in the scanner only see paths inside it (allowlist in `wrappers/validation.py`). The volume is created by `bootstrap-networks.sh` with mode `1777` (Hermes uid 10000 ↔ scanner uid 1001 must both write).
 - **Networks:** `hermes_default` (external, deliberately NOT internal — HM-07 documented exception: the agent needs direct egress to LLM APIs and Telegram Bot API; `gw_priority: 100`) + `hermes-scanner` (internal, `gw_priority: 0` → gateway `172.30.0.2`; all target probing goes through MCP `scanner` only).
 - **Network bootstrap:** all contour networks are `external: true` and created by `bash bootstrap-networks.sh` (idempotent; `--check` / `--recreate`; prints `PLAN`/`APPLIED`/`VERIFY`). The script also installs the host `DOCKER-USER` bridge-local rules for the router network. **These iptables rules do NOT survive a host reboot** — after a reboot re-run `bootstrap-networks.sh` (or the operator's `osint-networks.service` systemd unit, if installed) before `docker compose up`; `docker compose up` alone fails because the networks are external.
-- Compose upgrade path for this deploy: `docker compose pull && docker compose up -d --force-recreate` (see `references/upgrade-0225-to-0232.md` for the recorded recipe with same-flags/volume verification and restart-based rollback).
+- Compose upgrade path for this deploy: `docker compose pull && docker compose up -d --force-recreate` (same-flags/volume verification and restart-based rollback: `references/self-update.md`).
 
 ## Key locations (VPS install)
 
@@ -168,7 +168,7 @@ Code lives outside the agent's write scope and must not be edited from the sandb
 
 ## Telegram gateway multi-file media patch — decision rule
 
-- Deploy < 0.23.2: apply the host-side patch recorded in `references/telegram-media-patch.md` (run from HOST root: `docker exec -u 0 hermes python3 -c '<patch>'` on `/opt/hermes/plugins/platforms/telegram/adapter.py`, then `docker restart hermes`). The stored command is self-checking — its assertion aborts before any write if the anchor drifted.
+- Deploy < 0.23.2: apply the host-side patch to `/opt/hermes/plugins/platforms/telegram/adapter.py` (run from HOST root via `docker exec -u 0 hermes python3 -c '<patch>'`, then `docker restart hermes`); the patch command must be self-checking — its assertion must abort before any write if the anchor drifted. Prefer upgrading instead: the fix is upstream-native since 0.23.2.
 - Deploy ≥ 0.23.2: **skip the runtime patch** — the fix is upstream-native in `telegram_batching.py::merge_batched_event` (it pads `media_text_inlined` to `len(media_urls)` via `pad_inline_flags`), so the admission invariant that failed at 0.22.5 needs no host edit.
 - Always pick the path by version first (`metadata.version('hermes-agent')` / `hermes update --check`), not by symptom: the same refusal (`media_text_inlined_length`) has two distinct root causes depending on version.
 - Evidence rule: `media_text_inlined_length` is observed at the gateway admission layer. Host-level mechanics (iptables/killswitch) are not visible from this sandbox — never promote them to rule-level findings; tag them unverified/indirect or verify with host tooling.
@@ -200,9 +200,5 @@ cd /opt/hermes && npm audit fix && npm audit --omit=dev
 A clarifying question with an obvious default (e.g. "which direction?" when the user already signaled the answer, or a choice that has a safe reversible default) should NOT go through `clarify` — it burns the full user-interaction timeout if unanswered. Favor: proceed with a sensible reversible default and deliver the result, or pick a short `clarify_timeout`. Reserve `clarify` for genuinely branching, ambiguous decisions with real trade-offs. This matches this user's preference for momentum over blocking question prompts.
 
 ## References
-- `references/self-tuning.md` — config/settings change record for this install (session-reset plugin, doctor-warning noise, reserved slot for update/recreate-with-data commands).
 - `references/vps-selfhost-baseline.md` — VPS deployment baseline (doctor output, npm audit depth, venv write-permissions, free web-search providers).
-- `references/skills-hub-osint-install.md` — real skills-hub install transcript (file structure, skills-guard-v1 DANGEROUS verdict, allowed-by-default for official source).
 - `references/self-update.md` — self-update playbook: version sources, the three blockers, the plain-`docker run` upgrade recipe, rollback.
-- `references/telegram-media-patch.md` — host-side (root, docker exec) patch for Telegram gateway refusing multi-file messages (`media_text_inlined_length`); use when a 2+ file Telegram message is refused.
-- `references/upgrade-0225-to-0232.md` — recorded upgrade points: 2026-11-18 0.22.5 (bf0203a7) → 0.23.2; 2026-11-30 0.23.2 → 0.23.5 (a428f534) with post-upgrade checks and the `display.tool_progress: summary` → invalid-value gotcha; host-side compose recreate recipe with same flags/volume, doctor, scanner smoke test, + restart-based rollback. Update version stamps after every real upgrade.

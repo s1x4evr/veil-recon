@@ -1,8 +1,8 @@
-# Выбор сканирующих профилей: RECON (EASM) vs DFIR (`scanner 1.30.0` / `fix×8`)
+# Выбор сканирующих профилей: RECON (EASM) vs DFIR (`scanner 1.30.0`)
 
 > **Главное правило:** профиль сканера выбирается задачей, а не инструментом. Любой активный запуск `naabu` или `nmap` выполняется **исключительно** в окне чистого L3-выхода — на профиле шлюза **без WARP** (`warp=off`) — с обязательным возвратом на базовый WARP-профиль после завершения.
 >
-> **Имена профилей шлюза не хардкодить.** Единственный источник истины — `gateway_profiles()`; набор профилей меняется операционником (профиль без WARP опознаётся по `warp=off` в `browser_fetch("https://1.1.1.1/cdn-cgi/trace")`). Инвентарь и процедура: `../../network-surface-recon/references/vpn-gateway-inventory.md`. В таблицах ниже «no-WARP-профиль» и «Штатный WARP-профиль» — это **классы** профилей, а не их имена.
+> **Имена профилей шлюза не хардкодить.** Единственный источник истины — `gateway_profiles()`; набор профилей меняется операционником (профиль без WARP опознаётся по `warp=off` в `browser_fetch("https://1.1.1.1/cdn-cgi/trace")`). Инвентарь и процедура: `../../network-surface-recon/references/egress-and-vpn-ops.md`. В таблицах ниже «no-WARP-профиль» и «Штатный WARP-профиль» — это **классы** профилей, а не их имена.
 
 ---
 
@@ -74,7 +74,7 @@
 ---
 
 ## 5. Когда активное сканирование портов бесполезно
-- **Цель за Cloudflare / WAF Anycast:** сканирование портов покажет только стандартный профиль пограничного CDN (`80, 443, 8080, 8443`). Используй `httpx`, `browser_fetch` и методы поиска Origin IP (`../network-surface-recon/references/origin-ip-pivoting-and-antibot.md`).
+- **Цель за Cloudflare / WAF Anycast:** сканирование портов покажет только стандартный профиль пограничного CDN (`80, 443, 8080, 8443`). Используй `httpx`, `browser_fetch` и методы поиска Origin IP (`../../network-surface-recon/references/origin-ip-pivoting-and-antibot.md`).
 - **Синтетический ответчик (SYN-рефлектор / Honeypot):** если `naabu` в окне `no_WARP` возвращает сотни открытых портов без прикладных баннеров (`0` байт в ответ), не сканируй весь массив через `service_fingerprint` — проверь только срез критических портов и зафиксируй наличие рефлектора/межсетевого экрана.
 
-Связанные документы: `../network-surface-recon/references/scanner-tool-catalog.md`, `../network-surface-recon/references/profile-1-easm-audit.md`, `references/profile-2-dfir-ioc.md`.
+Связанные документы: `../../network-surface-recon/references/scanner-tool-catalog.md`, `../../network-surface-recon/references/profile-1-easm-audit.md`, `references/profile-2-dfir-ioc.md`.

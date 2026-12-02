@@ -1,4 +1,4 @@
-# Argument Contracts, Async Readback & Pitfalls (`scanner v1.30.0` / `fix×8`)
+# Argument Contracts, Async Readback & Pitfalls (`scanner v1.30.0`)
 
 Load before calling unfamiliar wrappers or diagnosing non-target errors.
 
@@ -45,9 +45,79 @@ Load before calling unfamiliar wrappers or diagnosing non-target errors.
 - **`email_harvest`:** takes `url`; crawls over the scheme you give it. If the host serves no TLS (`443` closed), `https://` fails with `_ssl.c:983: handshake operation timed out` (WARP) or `Connection refused` (no-WARP) — that is target state, not a tool fault: retry with `http://<host>` and record 0 hits as a real result, not `NOT TESTABLE`.
 - **`email_breach_check`:** treat `breaches` as evidence only for a real address from the target. Reserved/placeholder mailboxes return large generic lists (e.g. `nobody@example.com` → 65 "breaches"), so a non-empty list alone must never be reported as `CONFIRMED` exposure.
 - **`exiftool` & `gitleaks`:** Execute inside the `scanner` container with strict realpath allowlists (`wrappers/validation.py:411-436`): `exiftool` allows `/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools` (`tools/exiftool.py:14`); `gitleaks` allows `/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner` (`tools/gitleaks.py:15`). Symlinks are rejected (`Symbolic links are not allowed`), and `/tmp` or `/opt/data/audit/...` are **NOT** allowed (`Path escapes allowed directories`).
-- **Error-Class Decoding:
-- **`asset_manage` & `asset_snapshot` Type Drift:** When performing multiple `asset_snapshot` operations for the same target asset, it is crucial to explicitly specify the `asset_type` in *each* `asset_snapshot` call. Failure to do so can lead to the `asset_type` in `asset_manage(get)` being overwritten by the type from the *last* snapshot, causing inventory inconsistency. Always include `asset_type='domain'`, `asset_type='dns_record'`, etc., in every `asset_snapshot` call to maintain the correct asset type in the EASM inventory.**
+- **Error-Class Decoding:**
   - `Usage:` / `Invalid ...` / `Field required` → argument contract mismatch (check `inputSchema`, do not blame target).
   - `Non-public IP` / `SSRF` / `Path escapes allowed directories` → wrapper security gate working as intended.
-  - `Network is unreachable` / `Errno 101` → outbound VPN tunnel down (`references/egress-health-probe.md`).
+  - `Network is unreachable` / `Errno 101` → outbound VPN tunnel down (`references/egress-and-vpn-ops.md`).
   - `3×` identical upstream timeout/error on one target → record **`NOT TESTABLE`** and move on.
+- **`asset_manage` & `asset_snapshot` Type Drift:** When performing multiple `asset_snapshot` operations for the same target asset, explicitly specify `asset_type` in *each* `asset_snapshot` call. Failure to do so can let the type from the *last* snapshot win in the EASM row, causing inventory inconsistency. Always include `asset_type='domain'`, `asset_type='dns_record'`, etc. in every `asset_snapshot` call.
+
+## Scanner tool invocation contract
+
+1. **`gateway_switch` / `gateway_rotate` require `token`** — the first call returns `confirmation_required` with `CNF-XXXXXXXX`; retry immediately with `confirm_token="CNF-XXXXXXXX"` (single-use).
+2. **`nmap` gated profiles** (`full-ports`, `os`, `aggressive`, `vuln`, `vulners`, `ids-audit`) require the same confirmation token flow.
+3. **`naabu` profile names are not `nmap` profile names** — `naabu` takes `quick|standard|extended|web|databases|infra_k8s|network_mgmt|full` as `args[1]`; `nmap` takes its own set via the `profile=` parameter.
+4. **`httpx` accepts a single target** — loop over hosts yourself; the execution lock serializes them anyway.
+5. **`*_status` tools take the `job_id`** returned by the launching tool; never re-launch the scan to "check progress".
+6. **`get_runbook(name=...)`** accepts only the three built-in names (`domain-baseline`, `delta-watch`, `ip-triage`).
+
+## Проверка целостности контура (health-check)
+
+Быстрая проверка, что весь стек (`vpn-gateway`, `scanner`, `searxng`, `browser`) поднят,
+сети корректны и MCP-контур отвечает. Все команды — с хоста ВМ.
+
+### 1. Контейнеры
+
+```bash
+docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'vpn-gateway|scanner|searxng|browser'
+```
+
+Ожидаются 4 контейнера в состоянии `Up`. `searxng` и `browser` не имеют healthcheck —
+проверяется только `Up`.
+
+### 2. Сети Docker
+
+```bash
+docker network inspect vpn-gate_vpn-internal --format '{{.Name}} internal={{.Internal}}' \
+  && docker network inspect hermes-scanner --format '{{.Name}} internal={{.Internal}}'
+```
+
+Ожидание: `vpn-gate_vpn-internal internal=true`, `hermes-scanner internal=true`
+(внутренние сети без исходящего трафика — инвариант X-01 в `AGENTS.md`).
+
+### 3. VPN-маршрут внутри `scanner`
+
+```bash
+docker exec scanner cat /proc/net/route | awk '$2=="00000000"{print $1,$8}'
+```
+
+Ожидание: маршрут по умолчанию указывает на интерфейс туннеля (`wg0` либо `tun0` —
+точное имя зависит от конфигурации AmneziaWG в контейнере `vpn-gateway`).
+
+### 4. MCP-эндпоинт
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18081/mcp
+```
+
+Ожидание: `406` (MCP streamable-http отвечает `406 Not Acceptable` на GET без
+`Accept: text/event-stream`) — эндпоинт жив. Порт `18080` (REST API) на хосте
+намеренно не публикуется (debug-only, закомментировано в `scanner/docker-compose.yml`).
+
+### 5. Быстрая проверка инструментов через MCP
+
+После подключения к MCP (`http://127.0.0.1:18081/mcp`):
+
+- `gateway_check()` → `{ok: true, iface: <туннельный интерфейс>, via: "route"}`
+- `api_limits()` → список сервисов с остатками квот
+- `dns_lookup("example.com")` → непустые A-записи
+
+### 6. Если что-то не так
+
+| Симптом | Действие |
+|---|---|
+| `scanner` в состоянии unhealthy | `docker logs scanner --tail 50` — проверить, что `/proc/net/route` содержит маршрут через туннель (`EXPECTED_VPN_GATEWAY`) |
+| Нет маршрута по умолчанию в `scanner` | Проверить `vpn-gateway`: `docker exec vpn-gateway wg show`; затем `docker restart scanner` |
+| MCP недоступен (`curl` ≠ 406) | `docker logs scanner --tail 30` — MCP-процесс мог упасть; `docker restart scanner` |
+| Сеть не `internal` | Пересоздать сети: `bash bootstrap-networks.sh --recreate` (идемпотентно, на хосте ВМ) |
+| Профиль шлюза не переключается | `docker exec vpn-gateway vpnctl status`; `gateway_recover()` через MCP |

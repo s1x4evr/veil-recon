@@ -52,7 +52,7 @@ Verdict rules (levels orthogonal):
 it is not evidence about firewall rules you cannot see.
 
 Cross-link: the concrete gateway procedure (baseline → monitor → drop → record → verdict) is
-`network-surface-recon` §Staged failover rotation test; this section carries the verdict
+`../network-surface-recon/references/egress-and-vpn-ops.md`; this section carries the verdict
 methodology of staged adversarial tests.
 - **Answer form (always-on).** Verdict first, then the mechanism chain — why a probe returned what it did and what it proves about each level (info-disclosure | reachability | credential-access | host-compromise) — then exactly one next command, then remediation options with complexity, reliability, security, maintainability. No preamble, no marketing, no re-emission of transcripts. Hard tone: no emojis, no self-praise, no filler; the fact (raw quote) and its interpretation on separate lines; `NOT TESTABLE` where the channel failed — never soften it.
 - **Audit unit is the image, not the container.** Vulnerabilities are properties of the image digest (layer graph + lockfile), not of the running process. A `docker compose up -d --force-recreate` (with or without `--pull always`) changes the counts only if the registry published a newer image digest. Before claiming anything about a fix or a regression, compare the image digest (`docker inspect <image> --format '{{.Id}}'`); identical digests guarantee identical audit results. A remediation that stays on the same digest is the same image.
@@ -77,7 +77,7 @@ methodology of staged adversarial tests.
 5. **Report.** Invariants table + evidence chain + remediation options (complexity, reliability, security, maintainability). Worst case first.
 
 ## Pitfalls
-- **Reputation is not identity.** A third-party relay can carry a poor reputation yet be the vendor's own documented infrastructure. Verify the operator's claim against authoritative docs before escalating to compromise or MITM. Example: LiteManager's "New NOIP" relay `91.240.86.200`, flagged by 8 AV engines, is listed on their support page as the main ID router for the product — not automatically a compromise.
+- **Reputation is not identity.** A third-party relay can carry a poor reputation yet be the vendor's own documented infrastructure. Verify the operator's claim against authoritative docs before escalating to compromise or MITM. Example: a vendor's documented ID-relay (e.g. LiteManager's "New NOIP" router), flagged by several AV engines on reputation feeds, can still be listed on the vendor's support page as the main ID router for the product — not automatically a compromise.
 - **Aggregator façades are triage only.** First-epoch aggregates (`enrich_ip` CLEAN/0) are triage only; a clean aggregator out is never a verdict. Re-verify suspicious targets with direct `virustotal` + `rapiddns` (co-hosted check) before writing any verdict.
 - **Relay/registration points are a separate class.** Report them at the REACHABILITY level with reputation; do not escalate to credential-access or host-compromise without direct observation.
 - **Don't merge suspicion into compromise.** Keep the four levels orthogonal; record both if both are real.
@@ -86,3 +86,8 @@ methodology of staged adversarial tests.
 
 ## References
 - `references/invariants-baseline-template.md` — baseline table template (levels, verdicts, evidence chain).
+- `references/security-audit-methodology.md` — staged audit methodology and report shape.
+- `references/agent-trust-and-invariants.md` — reasoning-integrity invariants (R-series) + prompt-injection regression baseline.
+- `references/tool-container-containment.md` — container/credential containment invariants (C-series).
+- `references/mcp-tool-boundary-audit.md` — MCP tool-boundary audit method.
+- `references/scanner-ssrf-invariants.md` — SSRF / network invariants (I-series).

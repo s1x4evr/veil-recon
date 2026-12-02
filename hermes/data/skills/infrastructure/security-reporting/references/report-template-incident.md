@@ -50,7 +50,7 @@ Return this shape for `investigate ioc <domain/ip>`. Load at the final aggregati
 
 ## 6. Пакет для инициирования блокировки (Takedown & Abuse Pack) — ОПЦИОНАЛЬНО
 Заполняется, когда по результатам расследования есть юридически достаточная фактура для удаления
-инфраструктуры. Готовые шаблоны писем: `../../recon-triage/references/rosreester-egrn-abuse-package.md` (копировать
+инфраструктуры. Готовые шаблоны писем (RU + EN): §6.3 этого же документа (копировать
 структуру под свою цель).
 
 ### 6.1 Формируемая фактура (Evidence Summary)

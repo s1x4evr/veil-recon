@@ -24,8 +24,8 @@ Use this skill whenever compiling final deliverables, formal reports, malware/C2
 | Multi-node IP pool / segment study (`отчёт по IP / пулу`) | `references/per-node-audit-report.md` | Target Identification, Passive Infra, Reputation, Active Verification (own services), Verdicts by Level, `NOT TESTABLE` Gaps, Recommendations, Defanged IoCs |
 | Incident / C2 / phishing investigation (`investigate ioc`) | `references/report-template-incident.md` | IoC Card, Pivoting & Infra Graph, Active/TLS Fingerprint, Attribution & MITRE ATT&CK Table, Containment & SIEM/EDR Hunting, Optional RU/EN Takedown Pack |
 | Malware / C2 family dossier (`карточка ВПО / C2`) | `references/card-malware-c2.md` | Family & Aliases, Delivery & Execution Chain, Network/TLS/JARM Signatures, MITRE ATT&CK Matrix, Defanged IoC Roster, Detection & Mitigation |
-| Takedown / Abuse escalation (`пакет жалоб`) | `../recon-triage/references/rosreester-egrn-abuse-package.md` *(reference format)* | Bilingual (`RU` + `EN`) notices tailored per recipient role: Hosting ASN, Domain Registrar, CDN/WAF, Analytics Provider, CERT |
-| Internal deployment security audit (`итоговый отчёт + чек-лист`) | `../network-surface-recon/references/security-audit-methodology.md` | Unified Invariant Report (`audit-report-<name>.md`) + Exported Checklist (`ib-checklist-<name>.md`) |
+| Takedown / Abuse escalation (`пакет жалоб`) | `references/report-template-incident.md` §6 *(RU/EN шаблоны писем — §6.3)* | Bilingual (`RU` + `EN`) notices tailored per recipient role: Hosting ASN, Domain Registrar, CDN/WAF, Analytics Provider, CERT |
+| Internal deployment security audit (`итоговый отчёт + чек-лист`) | `../security-audit/references/security-audit-methodology.md` | Unified Invariant Report (`audit-report-<name>.md`) + Exported Checklist (`ib-checklist-<name>.md`) |
 
 ## 3. Universal Deliverable Invariants (Mandatory)
 

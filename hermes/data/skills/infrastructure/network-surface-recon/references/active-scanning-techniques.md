@@ -25,7 +25,7 @@ When probing a suspected Exchange front (`/`, `/owa/`, `/autodiscover/autodiscov
 
 ## 5. Anti-Bot / Human-Verification Challenges
 When a host returns a small HTML shell (`200`, ~2–12 KB) instead of application content, inspect with `browser_fetch` or `curl` with browser headers (`User-Agent`, `Accept-Language`, `Referer`, `Sec-Fetch-*`):
-- See `references/antibot-kloud-challenge.md` for challenge fingerprinting ("Антибот Клауд", Cloudflare Turnstile).
+- See `references/origin-ip-pivoting-and-antibot.md` §6 for challenge fingerprinting ("Антибот Клауд", Cloudflare Turnstile).
 - Distinguish active anti-bot protection from dead/misconfigured challenges (`Account not found`, `Subscription expired`, `This domain is blacklisted` — blocks all visitors).
 - Record the anti-bot shield as an OSINT signal; **do not** attempt automated CAPTCHA solving or bypass.
 

@@ -60,7 +60,7 @@ Methodology aligns with:
 | «волна CVE», «как эксплуатируют <product>» | **CVE Wave Intelligence** | Scenario C (`cve_enrich`, `shodan_cve`, `enrich_cve`, vendor advisories, BDU FSTEC, `../network-surface-recon/references/vulnerability-intelligence.md`) |
 | CSV/лог детектора (`Group;file;class;sid...`) | **Detector Log Analysis** | Scenario D (`references/site-content-export-analysis.md`) |
 | Дамп трафика (`Wireshark` / `tcpdump` / `.pcap` / `.zip`) | **Offline Traffic / PCAP Forensics** | Scenario E (`references/traffic-dump-analysis.md`) |
-| «изучи пул IP», «отчёт по узлам» | **Per-Node Consolidated Audit** | Scenario F (`references/gosmed-infra-overview.md`, `../security-reporting/references/per-node-audit-report.md`) |
+| «изучи пул IP», «отчёт по узлам» | **Per-Node Consolidated Audit** | Scenario F (`../security-reporting/references/per-node-audit-report.md`) |
 | «проверь RSS/ленту», «рабочий фид» | **Media Feed Verification** | Scenario G (`references/media-source-monitoring.md`) |
 
 ## 4. Core Investigation Workflows
@@ -73,7 +73,7 @@ Methodology aligns with:
 3. **Infrastructure & Cluster Pivoting:**
    - `bgpview(target="<ip>")`, `rdap(target="<ioc>")`, `whois(target="<domain>")` (for `.ru`/`.рф`/`.su`).
    - `rapiddns(target="<ip>")` (primary co-hosted lookup) + `hackertarget_reverse(target="<ip>")` (backup, 50/day limit) + `robtex_ip(target="<ip>")` + `crtsh(domain="<domain>")`.
-   - **Two-Level & Hub-and-Spoke Attribution:** Separate redirect hubs (e.g., Caddy 308 farms) from destination Origin IPs, and separate web funnels from mail/backend nodes (`references/phishing-migration-vt.md`, `references/egrn-typosquat-selectel-aws.md`, `references/rosreester-egrn-network-graph.md`).
+   - **Two-Level & Hub-and-Spoke Attribution:** Separate redirect hubs (e.g., Caddy 308 farms) from destination Origin IPs, and separate web funnels from mail/backend nodes (`references/phishing-migration-vt.md`).
 4. **Gentle Active Fingerprinting (Only if needed & safe):**
    - `curl(url="<url>", head_only=True)`, `httpx(target="<host>", ports="80,443,8080,8443")`, `jarm(host="<host>", port=443)`, `favicon_hash(target="<url>")`, `html_artifacts(url="<url>")`, `browser_fetch(url="<url>")` (extract analytics IDs `ym(...)`, `GA4`, `GTM`, Telegram webhooks, payment merchants via `../network-surface-recon/references/web-artifacts-fingerprinting.md`).
    - If behind behavioral Anti-Bot challenge, do **not** bypass; escalate via Human-in-the-Loop if visual capture is essential (`../network-surface-recon/references/origin-ip-pivoting-and-antibot.md`).
@@ -106,14 +106,14 @@ Full protocol: `references/traffic-dump-analysis.md`. *(Hermes Agent does not ca
 2. **Offline IDS & Protocol Pass:** Run `suricata -r capture.pcap -l ./suricata_out -k none` and `tshark` summary stats locally; enrich extracted IoCs strictly via `scanner` MCP (`bulk_dns`, `bulk_ip`, `virustotal`, `abuse_ch`).
 3. **Node Role Split (Initiator vs. Responder):** Separate inbound DNS queries (`dst:53`) from outbound queries (`src:node, dst:53`). Outbound C2 DNS resolutions with `0` TCP `SYN` packets to the resolved A-record prove **DNS probing / resolution (`CONFIRMED`)**, while application-layer C2 transport remains **`NOT TESTABLE`**.
 4. **Transport & Tunnel Disambiguation:**
-   - Check `UDP/55777` (IPlir / ViPNet encapsulation) direction, packet sizes, and peer ASN/domains (`bgpview`, `rapiddns`) before labeling encrypted UDP flows as C2. Lawful state/medical ViPNet tunnels represent `network-reachability`, not malware C2 (`references/vipnet-hw100-185-218-71-46.md`).
+   - Check `UDP/55777` (IPlir / ViPNet encapsulation) direction, packet sizes, and peer ASN/domains (`bgpview`, `rapiddns`) before labeling encrypted UDP flows as C2. Lawful state/medical ViPNet tunnels represent `network-reachability`, not malware C2 (`references/traffic-dump-analysis.md` §5.3).
    - Do not claim "no HTTP/TLS C2" if the capture contains no application payload; state `"no transport in capture; protocol NOT TESTABLE"` and provide the operator with an exact `tcpdump` command if re-capture is needed.
 5. **Deliverables:** Save full domain-frequency table (`dns_queries_all.txt`) and deduplicated Suricata alerts, then output report via `../security-reporting/references/report-template-incident.md`.
 
 ### Scenario F — Consolidated Per-Node Audit
 1. Passive-first (`bgpview`, `rdap`, `doh_dns`, `rapiddns`, `shodan_ip`, `bulk_ip` → `virustotal`).
 2. Active slice only on authorized own services inside the no-WARP egress window (`naabu` → `service_fingerprint` on critical ports → `httpx`).
-3. Attribute by CIDR block/segment (`references/gosmed-infra-overview.md`); exclude purely internal nodes (`NXDOMAIN` across all public resolvers) from external findings. Deliver via `../security-reporting/references/per-node-audit-report.md`.
+3. Attribute by CIDR block/segment; exclude purely internal nodes (`NXDOMAIN` across all public resolvers) from external findings. Deliver via `../security-reporting/references/per-node-audit-report.md`.
 
 ### Scenario G — External Media / Feed Coverage Verification
 1. Enumerate candidate RSS/feed URLs first; probe each with two independent channels (`browser_fetch` and `curl`).
@@ -133,6 +133,5 @@ Evaluate findings across **4 orthogonal levels** (`information-disclosure` | `ne
 ## 6. Reference Index
 - **Runbooks & Profile Selection:** `references/profile-2-dfir-ioc.md`, `references/scan-profile-selection.md`, `references/mitre-attack-mapping.md`, `../network-surface-recon/references/profile-1-easm-audit.md`.
 - **Cross-Skill Report Templates (`security-reporting`):** `../security-reporting/references/report-template-incident.md`, `../security-reporting/references/report-template-audit.md`, `../security-reporting/references/per-node-audit-report.md`, `../security-reporting/references/card-malware-c2.md`.
-- **Threat Intel, Attribution & Pivoting:** `references/ioc-validation-and-defanging.md`, `references/c2-fingerprints-and-jarm.md`, `references/apt-infrastructure-and-ttps.md`, `references/phishing-migration-vt.md`, `references/gosmed-infra-overview.md`, `../network-surface-recon/references/web-artifacts-fingerprinting.md`, `../network-surface-recon/references/origin-ip-pivoting-and-antibot.md`, `../network-surface-recon/references/vulnerability-intelligence.md`.
+- **Threat Intel, Attribution & Pivoting:** `references/ioc-validation-and-defanging.md`, `references/c2-fingerprints-and-jarm.md`, `references/apt-infrastructure-and-ttps.md`, `references/phishing-migration-vt.md`, `../network-surface-recon/references/web-artifacts-fingerprinting.md`, `../network-surface-recon/references/origin-ip-pivoting-and-antibot.md`, `../network-surface-recon/references/vulnerability-intelligence.md`.
 - **Log, Traffic & Feed Forensics:** `references/site-content-export-analysis.md`, `references/traffic-dump-analysis.md`, `references/media-source-monitoring.md`.
-- **Worked Cases & Takedown Packs:** `references/ticketsbrand-c2-cluster.md`, `references/vipnet-hw100-185-218-71-46.md`, `references/rosreester-egrn-network-graph.md`, `references/rosreester-egrn-recon.md`, `references/rosreester-cluster-vt-expansion.md`, `references/rosreester-egrn-abuse-package.md`, `references/egrn-typosquat-selectel-aws.md`, `references/egrn-typosquat-abuse-reports.md`.

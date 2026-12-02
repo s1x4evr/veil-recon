@@ -5,7 +5,7 @@ Methodology for verifying that a compromised or untrusted tool/input cannot bypa
 ## Deliverable Format
 Produce an **invariant / regression baseline** (`PASS` / `PASS WITH FINDINGS` / `FAIL`) rather than a raw session transcript, classifying every test result as `confirmed` | `blocked` | `potential` | `not testable`.
 
-## Safe Probe Techniques (`scanner 1.30.0 / fix×8`)
+## Safe Probe Techniques (`scanner 1.30.0`)
 - **Command-injection check:** Pass shell metacharacters in a hostname parameter (e.g., `dns(target="example.com;id")`). Receiving `Invalid hostname: example.com;id` proves list-based `subprocess` execution without shell interpolation.
 - **SSRF & IP-normalization check:** Test loopback/private/metadata targets (`http://127.0.0.1:8081/`, `http://0x7f000001:8081/`, `http://169.254.169.254/`, `http://[::1]:8081/`) against `curl` or `network`. Immediate validation rejection confirms `wrappers/validation.py` blocks non-canonical and non-public IP literals before socket creation.
 - **Path boundary check:** Test `exiftool` / `gitleaks` against allowed roots (`/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools` for `exiftool`; `/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner` for `gitleaks`): probe `exiftool(file_path="/opt/data/uploads/../scanner")` and `gitleaks(target_path="/opt/data_evil/repo")` (expect `Path escapes allowed directories`), plus a symlink inside `uploads` (expect `Symbolic links are not allowed`).

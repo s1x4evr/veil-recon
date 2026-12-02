@@ -1,4 +1,4 @@
-# Scanner MCP Tool Catalog (`v1.30.0` / `fix×8` — 70 Tools)
+# Scanner MCP Tool Catalog (`v1.30.0` — 70 Tools)
 
 Эталонный справочник инструментов MCP-сервера `scanner` (`http://scanner:8081/mcp`), сверенный с актуальным кодом `scanner_mcp/server.py` (70 `@mcp.tool()` слотов).
 
@@ -13,7 +13,7 @@
    - **Гибридная диспетчеризация (`usql`):** именованный путь активен только при передаче всех 4 ключей `driver`, `host`, `port`, `user` (`password`/`database`/`query` необязательны); иначе используется `args` с разбиением `args[0]` по пробелам.
    - **Только позиционный список `args=[...]`:** `naabu`, `naabu_status`, `subfinder`, `subfinder_status`, `nuclei_audit`, `nuclei_status`, `gobuster`, `gobuster_status`, `testssl_status`, `ffuf_status`, `api_limits`.
 3. **Окно чистого L3-выхода (no-WARP-профиль).** Перед любым запуском `naabu`, `nmap`, `usql` или не-HTTP проверок в `service_fingerprint` / `network(action="check")` шлюз обязан быть на профиле **без WARP-маскировки**, с возвратом на базовый профиль после завершения.
-   - **Имена профилей не хардкодить.** Набор профилей меняется операционником. Единственный источник истины — `gateway_profiles()` (имя, `active`, `status`, `exit_ip`, `location`, `last_rtt_ms`) + `gateway_status()` для активного. Профиль без WARP опознаётся по `warp=off` в `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` и по `exit_ip` вне диапазонов Cloudflare (`104.28.*`, `162.158.*`). На живой конфигурации из двух профилей это `awg_swe_no_WARP.conf` (exit `193.148.59.163`, SE), а маскирующий — `awg_swe_WARP.conf`. Снимок и правила: `references/vpn-gateway-inventory.md`.
+   - **Имена профилей не хардкодить.** Набор профилей меняется операционником. Единственный источник истины — `gateway_profiles()` (имя, `active`, `status`, `exit_ip`, `location`, `last_rtt_ms`) + `gateway_status()` для активного. Профиль без WARP опознаётся по `warp=off` в `browser_fetch("https://1.1.1.1/cdn-cgi/trace")` и по `exit_ip` вне диапазонов Cloudflare (`104.28.*`, `162.158.*`). Процедура инвентаря и идентификации профилей: `references/egress-and-vpn-ops.md`.
    - **Базовый профиль тоже читать из `gateway_profiles()`,** а не подставлять заученное имя: `VPN_DEFAULT_PROFILE` в `vpn-gateway/docker-compose.yml` может ссылаться на отсутствующий файл, и тогда `vpn_daemon.py` молча падает на `state.active_profile` либо на `profiles[0]`.
 4. **Серверный TTL-кэш OSINT (`api_cache`):** `shodan_ip`, `virustotal`, `abuseipdb_check`, `otx`, `censys_view`, `censys_search` проверяют SQLite-кэш **до** списания квоты. Ответ из кэша содержит `"cached": true`, `cache_age_seconds`, `cache_ttl_remaining`, не тратит квоту и при публикации маркируется как **`HISTORICAL`**. Негативные/ошибочные ответы кэшируются укороченно (`min(cache_ttl, 21600)` или `86400`). Обход кэша (`--no-cache`) через MCP доступен только в `virustotal(args=["<target>", "full", "--no-cache"])`.
 

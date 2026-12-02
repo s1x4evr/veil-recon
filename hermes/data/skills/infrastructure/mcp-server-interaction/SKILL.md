@@ -75,7 +75,7 @@ Also use for:
    payload = json.loads(text_out)
    ```
 
-## Critical Contracts & Pitfalls (`v1.30.0` / `fix×8`)
+## Critical Contracts & Pitfalls (`v1.30.0`)
 
 - **Single execution slot (`locks/execution.lock`):** Active probes (`nmap`, `httpx`, `curl`, `dns`, `naabu`, `gobuster`, `ffuf`, `nuclei_audit`, `testssl`, `subfinder`, etc.) acquire a single global non-blocking lock (`MAX_CONCURRENT_PROCESSES = 1`). Firing a second active call while a scan is running fails immediately with `"Another scanner process is already running"` (no retry loop or server cooldown; stale locks are broken automatically after `effective_timeout + 15s`). **21 non-slot tools** (`wrappers/executor.py: NO_SLOT_TOOLS`): `nmap_status`, `naabu_status`, `subfinder_status`, `nuclei_status`, `testssl_status`, `ffuf_status`, `gobuster_status`, `asset_manage`, `asset_snapshot`, `asset_diff`, `get_runbook`, `enrich_ip`, `enrich_domain`, `enrich_cve`, `cve_enrich`, `bulk_ip`, `bulk_dns`, `api_limits`, `speedtest`, `web_search`, **`vpn_ctl`**. They bypass the lock while a long **background** job runs; during a **foreground** call the queue is shared and they wait too.
   - **`gateway_*` are non-slot.** The MCP family dispatches into the internal module `vpn_ctl`, which is in `NO_SLOT_TOOLS`. Live check: `vpn_ctl status` returned in **0.03 s** while a foreground `whois` held the queue. Earlier notes claiming `gateway_*` wait behind a foreground call are superseded — still schedule gateway switches outside an active scan window, because the `vpn-gateway` daemon itself is busy while switching.
@@ -97,6 +97,6 @@ Also use for:
 ## Reference Files
 - `references/scanner-response-parsing.md` — exact JSON response envelopes for sync tools and all 7 async `*_status` tools.
 - `references/scanner-nmap.md` — `nmap` profile grammar, `-Pn` support, `CNF-...` confirmation flow, and `no_WARP` egress rule.
-- `references/scanner-worked-example.md` — worked HTTP/JSON-RPC transcript and contract rules for `scanner v1.30.0 / fix×8`.
+- `references/scanner-worked-example.md` — worked HTTP/JSON-RPC transcript and contract rules for `scanner v1.30.0`.
 - `references/adversarial-mcp-review.md` — layered security review methodology for testing MCP wrappers.
-- `references/service-port-fingerprint.md` — multi-layer fingerprinting of ambiguous open ports via `scanner` MCP.
+- `../network-surface-recon/references/service-attribution-and-triage.md` — multi-layer fingerprinting of ambiguous open ports via `scanner` MCP (§2).

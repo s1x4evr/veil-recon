@@ -1,6 +1,6 @@
 # Профиль 1: Внешний аудит защищённости (EASM / Audit Target)
 
-Исполняемый runbook для команды `audit target <domain|ip>` в рамках скилла `network-surface-recon` (`scanner 1.30.0 / fix×8`).
+Исполняемый runbook для команды `audit target <domain|ip>` в рамках скилла `network-surface-recon` (`scanner 1.30.0`).
 
 ## Порядок выполнения (строго последовательно для активных слотов)
 

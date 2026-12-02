@@ -72,4 +72,4 @@
 
 ## Связные материалы
 - `references/origin-ip-pivoting-and-antibot.md` — поиск Origin IP за WAF и эскалация Human-in-the-Loop.
-- `../recon-triage/references/ioc-validation-and-defanging.md` — правила валидации и обезвреживания индикаторов компрометации.
+- `../../recon-triage/references/ioc-validation-and-defanging.md` — правила валидации и обезвреживания индикаторов компрометации.

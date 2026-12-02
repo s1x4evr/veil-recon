@@ -30,7 +30,7 @@
 └────────────────────────────────────────────────────────┘
         │  (UDP obfuscated tunnel via eth0 / 172.31.0.2)
         ▼
-[VPS Node (FR / DE2 / SE / PL / DE)] ──► [WARP (01–05) | Bare L3 (06)] ──► Internet
+[VPS Node (PoP 1..N)] ──► [WARP (warp-профили) | Bare L3 (no-WARP профиль)] ──► Internet
 ```
 
 ---
@@ -52,17 +52,24 @@
 
 Профили монтируются в `/etc/amnezia/profiles` в режиме `ro` из `./data/profiles` и отсортированы по приоритету:
 
-| Приоритет | Файл профиля | Локация / CF PoP | Exit IP | WARP | Скорость (DL / UL) | Роль в кластере |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1 (Default)** | `01_awg_fr.conf` | FR (`CDG`) | `104.28.211.192` | `on` | 67–185 / 35–114 Mbps | Основной штатный канал (OSINT, HTTP, браузер) |
-| **2** | `02_awg_de2.conf` | DE (`FRA`) | `104.28.197.9` | `on` | 98–100 / 93–104 Mbps | Первый резерв (стабильный 100/100 + новый IP) |
-| **3** | `03_awg_swe.conf` | SE (`ARN`) | `104.28.225.221` | `on` | 141–154 / 48–132 Mbps | Второй резерв (высокий DL, 3-й IP) |
-| **4** | `04_awg_pl.conf` | PL (`WAW`) | `104.28.244.231` | `on` | 109–115 / 55–82 Mbps | Глубокий резерв (4-й IP) |
-| **5** | `05_awg_de.conf` | DE (`FRA`) | `104.28.197.9` | `on` | 35–38 / 10–12 Mbps | Аварийный (shared IP с `de2`) |
-| **6 (Active Window)** | `06_awg_swe_no_WARP.conf` | SE (`ARN`) | `193.148.59.163` | **`off`** | ~42.9 / ~26.6 Mbps | **Окно активного скана (bare L3):** `naabu`, `nmap`, `service_fingerprint`, `usql`, не-HTTP TCP |
+| Приоритет | Файл профиля | Класс выхода | WARP | Роль в кластере |
+| :--- | :--- | :--- | :--- | :--- |
+| **1 (Default)** | `<default_warp_profile>.conf` | Cloudflare WARP (L4-прокси) | `on` | Основной штатный канал (OSINT, HTTP, браузер) |
+| **2…N (Reserve)** | `<warp_profile_N>.conf` | Cloudflare WARP (L4-прокси) | `on` | Резервы авторотации (по одному на каждый PoP) |
+| **N+1 (Active Window)** | `<no_warp_profile>.conf` | чистый L3 (без WARP) | **`off`** | **Окно активного скана (bare L3):** `naabu`, `nmap`, `service_fingerprint`, `usql`, не-HTTP TCP |
 
-### Зачем нужен профиль `06_awg_swe_no_WARP.conf`
-Cloudflare WARP (`01`–`05`) работает как прозрачный L4 TCP-прокси и возвращает ранний `SYN-ACK` с edge-узла, из-за чего сканеры портов (`naabu`, `nmap`) выдают ложнооткрытые порты (например, 1–36 подряд), а не-HTTP протоколы (`SMTP 25`, `SMB 445`, прямые порты СУБД) блокируются. Перед активным сканированием портов агент переключается на `06_awg_swe_no_WARP.conf` (подтверждая `warp=off` через `gateway_check()` / `speedtest()`), а после завершения **обязательно возвращает** шлюз на `01_awg_fr.conf` (`warp=on`).
+> **Имена профилей, локации PoP и замеры скоростей из документации убраны (VG-11/VG-12).**
+> Конкретные имена `.conf`, коды аэропортов PoP, exit-IP и замеры DL/UL — это данные
+> собственной инфраструктуры оператора; в репозитории они не хранятся и меняются вместе
+> с конфигами на шлюзе. Актуальный набор профилей и их состояние получаются только в
+> рантайме: `gateway_profiles()` (список), `gateway_status()` (активный профиль, exit-IP,
+> локация, RTT), `speedtest()` (замеры скорости), `curl https://1.1.1.1/cdn-cgi/trace`
+> внутри контура (`warp=on|off`). Сами `.conf` лежат в `./data/profiles/` и не коммитятся.
+> Стартовый профиль задаёт оператор: `VPN_DEFAULT_PROFILE=` в `vpn-gateway/.env`
+> (в `docker-compose.yml` имя не зафиксировано).
+
+### Зачем нужен профиль без WARP (`<no_warp_profile>.conf`)
+Cloudflare WARP (все warp-профили пула) работает как прозрачный L4 TCP-прокси и возвращает ранний `SYN-ACK` с edge-узла, из-за чего сканеры портов (`naabu`, `nmap`) выдают ложнооткрытые порты (например, 1–36 подряд), а не-HTTP протоколы (`SMTP 25`, `SMB 445`, прямые порты СУБД) блокируются. Перед активным сканированием портов агент получает список профилей через `gateway_profiles()`, переключается на профиль без WARP (подтверждая `warp=off` через `gateway_check()` / `speedtest()`), а после завершения **обязательно возвращает** шлюз на базовый WARP-профиль (`warp=on`) — тот, что был активен до переключения.
 
 ---
 
@@ -79,7 +86,7 @@ Cloudflare WARP (`01`–`05`) работает как прозрачный L4 TC
 * `VPN_CHECK_INTERVAL=5` — интервал опроса активного туннеля (секунд).
 * `VPN_FAIL_THRESHOLD=2` — количество подряд идущих провалов для запуска ротации.
 * `VPN_PROBE_TIMEOUT=2.5` — таймаут одного HTTP-запроса проверки (секунд).
-* `VPN_DEFAULT_PROFILE=01_awg_fr.conf` — профиль, поднимаемый при старте/перезапуске контейнера.
+* `VPN_DEFAULT_PROFILE` — профиль, поднимаемый при старте/перезапуске контейнера; задаётся оператором в `vpn-gateway/.env` (в `docker-compose.yml` подставляется как `${VPN_DEFAULT_PROFILE:-}`). Пустое значение = демон берёт сохранённый `state.active_profile`, иначе первый профиль по приоритету.
 * **Фактическое время failover (подтверждено тестами):** **~24–30 секунд** (среднее **~27 с**) от момента обрыва узла до переключения data-plane и status-plane на следующий живой профиль.
 
 ---
@@ -101,7 +108,7 @@ Cloudflare WARP (`01`–`05`) работает как прозрачный L4 TC
 | `VPN_EGRESS_SUBNET` | `172.31.0.0/24` | Явная роль egress-сети к пиру AmneziaWG |
 | `VPN_GATEWAY_IP` | `172.30.0.2` | Адрес шлюза во внутренней сети: его ожидает `EXPECTED_VPN_GATEWAY` в `scanner` и его же использует `VPN_GATEWAY_IP` на стороне сканера |
 | `VPN_SERVICE_HOSTS` | `scanner=172.30.0.3,searxng=172.30.0.4,browser=172.30.0.10` | Статические A-записи контура в `dnsmasq` (X-04) |
-| `VPN_DEFAULT_PROFILE` | `01_awg_fr.conf` | Стартовый профиль при инициализации контейнера |
+| `VPN_DEFAULT_PROFILE` | пусто (`${VPN_DEFAULT_PROFILE:-}`, значение — в `vpn-gateway/.env`) | Стартовый профиль при инициализации контейнера; при пустом значении — сохранённый `state.active_profile` либо `profiles[0]` |
 | `VPN_PROFILES_DIR` | `/etc/amnezia/profiles` | Директория с `.conf` файлами AmneziaWG |
 | `VPN_STATE_FILE` | `/var/lib/amnezia/state.json` | Файл персистентного состояния (в volume `vpn-gateway-state`) |
 
@@ -124,8 +131,8 @@ docker exec vpn-gateway vpnctl status
 # Список всех профилей и их последнее проверенное состояние
 docker exec vpn-gateway vpnctl list
 
-# Принудительное переключение на конкретный профиль
-docker exec vpn-gateway vpnctl switch 06_awg_swe_no_WARP.conf
+# Принудительное переключение на конкретный профиль (имя — из вывода `vpnctl list`)
+docker exec vpn-gateway vpnctl switch <profile_name>.conf
 
 # Ручная ротация на следующий профиль по кругу
 docker exec vpn-gateway vpnctl rotate
@@ -139,7 +146,7 @@ docker exec vpn-gateway vpnctl check
 * `GET /health` — Docker healthcheck (`200 OK` при активном здоровом туннеле, `503` при сбое).
 * `GET /status` — полная телеметрия туннеля (`wg0` rx/tx, `handshake_age_sec`, `exit_ip`, `rtt_ms`).
 * `GET /profiles` — реестр всех `.conf` профилей с кешированными результатами проверок.
-* `POST /switch` — тело `{"profile": "01_awg_fr.conf"}`.
+* `POST /switch` — тело `{"profile": "<profile_name>.conf"}` (имя — из `GET /profiles`).
 * `POST /rotate` — переход на следующий живой профиль.
 * `POST /check` — мгновенный запуск `probe_tunnel()`.
 

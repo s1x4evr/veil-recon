@@ -112,8 +112,9 @@ mcp_servers:
 - Вызовы scanner MCP — строго последовательно, без параллельных сканов; асинхронные задачи:
   запуск → опрос `*_status`/`job_status` → следующий шаг.
 - Перед активным сканированием портов / не-HTTP сервисами / повторным JARM — переключение шлюза
-  на `06_awg_swe_no_WARP.conf` через `gateway_switch`, проверка `warp=off`
-  (`browser_fetch https://1.1.1.1/cdn-cgi/trace`), возврат на `01_awg_fr.conf`.
+  на профиль без WARP (имя — из `gateway_profiles()`, в промпте не зафиксировано) через
+  `gateway_switch`, проверка `warp=off` (`browser_fetch https://1.1.1.1/cdn-cgi/trace`),
+  возврат на базовый WARP-профиль (активный до переключения).
 - Gated-профили nmap (`os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`)
   и мутации шлюза — через одноразовый токен `CNF-...`.
 - Перед платными API (`censys_view`, `censys_search`, `virustotal`, `urlscan`) — проверка остатка

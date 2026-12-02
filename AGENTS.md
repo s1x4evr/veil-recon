@@ -23,6 +23,7 @@
 3. **Filesystem allowlists:** `exiftool` (`/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools`) and `gitleaks` (`/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner`) must strictly reject symlinks and `/tmp`.
 4. **EASM metadata:** `record_snapshot` must never overwrite existing `asset_type`, `ownership` (especially `ignored`), or `lifecycle`.
 5. **Secrets hygiene:** Never log raw `usql` passwords, `gitleaks` `Secret` fields, or API keys (`VIRUSTOTAL_API_KEY`, `CENSYS_API_TOKEN`, `ABUSEIPDB_API_KEY`, `OTX_API_KEY`, `URLSCAN_API_KEY`, `ABUSE_CH_API_KEY`).
+6. **Report storage:** Case material about real targets (reports, incident write-ups, abuse packages, dumps) lives only in `hermes/data/reports/<YYYY-MM-DD>_<target>/` (in-container `/opt/data/reports/...`), which is git-ignored. Real public IPs, target domains, organization names and the operator's own VPS addresses must never be committed under `hermes/data/skills/` — documentation there uses RFC 5737 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) and `example.com` / `example.org`. Legitimate test targets only: `1.1.1.1`, `scanme.nmap.org`, `badssl.com`. Telegram IDs and bot tokens live only in `hermes/data/.env`; `hermes/data/config.yaml` references them as `${env:NAME}`.
 
 ## Verification Commands (Definition of Done)
 - Syntax & lint: `ruff check scanner/` and `python3 -m py_compile` on modified files.
