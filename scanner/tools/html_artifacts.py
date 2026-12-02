@@ -3,16 +3,17 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import ipaddress
 import json
 import re
 import ssl
 import urllib.error
 import urllib.parse
-import urllib.request
 from bs4 import BeautifulSoup  # type: ignore[import-not-found]
 
-from wrappers.common import order_pins
+from wrappers.common import PinnedHTTPSConnection, order_pins
 from wrappers.validation import ValidationError, parse_and_validate_url
 
 DEFAULT_TIMEOUT = 15
@@ -21,23 +22,25 @@ MAX_REDIRECTS = 3
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
 
-def _pin_url(url: str, target_ip: str) -> tuple[str, str]:
-    parsed = urllib.parse.urlsplit(url)
-    host_header = parsed.netloc
-    ip_obj = ipaddress.ip_address(target_ip)
-    ip_host = f"[{target_ip}]" if ip_obj.version == 6 else target_ip
-    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
-    pinned_url = urllib.parse.urlunsplit(
-        (parsed.scheme, pinned_netloc, parsed.path, parsed.query, parsed.fragment)
-    )
-    return pinned_url, host_header
+def _host_header(hostname: str, port: int, scheme: str) -> str:
+    """Host по RFC 7230: порт указывается только если он не дефолтный для схемы."""
+    default_port = 443 if scheme == "https" else 80
+    return f"{hostname}:{port}" if port != default_port else hostname
 
 
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) != 1:
         raise ValidationError("Usage: html_artifacts <url>")
     url = str(args[0]).strip()
-    if not url.startswith(("http://", "https://")):
+
+    # HA-04: явная схема сохраняется как есть: http:// НЕ поднимается в https://
+    # (схема меняется только при реальном редиректе от сервера). Голый хост
+    # трактуется как https://, регистр схемы нормализуется, чтобы HTTP://example
+    # не превращался в «https://HTTP://example».
+    scheme_match = re.match(r"^(https?)://(.*)$", url, re.IGNORECASE | re.DOTALL)
+    if scheme_match:
+        url = f"{scheme_match.group(1).lower()}://{scheme_match.group(2)}"
+    else:
         url = f"https://{url}"
 
     norm_url, _, _, _ = parse_and_validate_url(url)
@@ -127,50 +130,70 @@ def extract_from_html(html: str, base_url: str = "") -> dict:
     }
 
 
-class _StopRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _fetch_pinned(
     url: str,
     timeout: int,
     insecure: bool = False,
 ) -> tuple[str, str, str | None]:
-    norm_url, _, _, public_ips = parse_and_validate_url(url)
+    norm_url, hostname, port, public_ips = parse_and_validate_url(url)
     # HA-01: pin выбирается с приоритетом IPv4 — при отсутствии IPv6-egress
     # AAAA-пин даёт мгновенный отказ, который читается как «сайт лежит».
     ordered = order_pins(public_ips)
     if not ordered:
         raise ValidationError("Host has no validated public IP addresses")
-    pinned_url, host_header = _pin_url(norm_url, ordered[0])
 
-    req = urllib.request.Request(
-        pinned_url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Host": host_header,
-        },
-    )
-    ctx = ssl.create_default_context()
-    # HA-02: pinned_url использует IP-литерал, поэтому имя хоста не сверяется;
-    # цепочка сертификата проверяется, пока insecure не включён.
-    ctx.check_hostname = False
-    if insecure:
-        ctx.verify_mode = ssl.CERT_NONE
-    opener = urllib.request.build_opener(_StopRedirect, urllib.request.HTTPSHandler(context=ctx))
+    parsed = urllib.parse.urlsplit(norm_url)
+    scheme = parsed.scheme.lower()
+    target_ip = ordered[0]
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        # HA-03: Host и SNI несут настоящее имя хоста, хотя TCP-соединение
+        # идёт на pinned IP — иначе виртуальный хост не может выбрать сертификат.
+        "Host": _host_header(hostname, port, scheme),
+        "Connection": "close",
+    }
+
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        # HA-03: сертификат сверяется с hostname (а не с IP-литералом), поэтому
+        # check_hostname остаётся включённым; insecure-проход отключает только
+        # проверку цепочки (HA-02), но не SNI.
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        conn = PinnedHTTPSConnection(hostname, port, pinned_ip=target_ip, timeout=timeout, context=ctx)
+    else:
+        literal = f"[{target_ip}]" if ipaddress.ip_address(target_ip).version == 6 else target_ip
+        conn = http.client.HTTPConnection(literal, port, timeout=timeout)
 
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            content_type = resp.headers.get("Content-Type", "")
-            raw = resp.read(MAX_BODY_SIZE).decode("utf-8", errors="ignore")
-            return raw, content_type, None
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            location = exc.headers.get("Location")
-            if location:
-                return "", "", urllib.parse.urljoin(norm_url, location)
-        raise
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        reason = resp.reason or ""
+        location = resp.getheader("Location")
+        content_type = resp.getheader("Content-Type", "")
+        headers_map = resp.headers
+        raw_body = resp.read(MAX_BODY_SIZE)
+    finally:
+        conn.close()
+
+    # Схема меняется только здесь — по реальному 3xx от сервера.
+    if 300 <= status < 400:
+        if location:
+            return "", "", urllib.parse.urljoin(norm_url, location)
+        raise urllib.error.HTTPError(norm_url, status, reason, headers_map, io.BytesIO(raw_body))
+
+    if status >= 400:
+        raise urllib.error.HTTPError(norm_url, status, reason, headers_map, io.BytesIO(raw_body))
+
+    return raw_body.decode("utf-8", errors="ignore"), content_type, None
 
 
 def _tls_verification_error(exc: Exception) -> str | None:

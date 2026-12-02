@@ -10,10 +10,11 @@ from datetime import datetime, timedelta, timezone
 import io
 import ipaddress
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import shutil
-from subprocess import TimeoutExpired
+from subprocess import TimeoutExpired, run
 import threading
 import time
 import urllib.parse
@@ -1864,3 +1865,157 @@ def test_batch5_searxng_disables_yahoo_engine():
     assert engines["yahoo"]["disabled"] is True
     for stable in ("bing", "yandex", "seznam"):
         assert engines[stable]["disabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Batch 6: HA-03 (SNI при IP-pinning), HA-04 (явная схема http:// сохраняется)
+# ---------------------------------------------------------------------------
+
+SNI_HOST = "sni-required.example.invalid"
+
+
+class _ArtifactHandler(BaseHTTPRequestHandler):
+    """Минимальный узел-мишень: отдаёт HTML с meta generator, логирует путь."""
+
+    requests: list[str] = []
+
+    def do_GET(self):
+        type(self).requests.append(self.path)
+        body = b'<html><head><meta name="generator" content="Caddy 2"></head><body>ok</body></html>'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 — сигнатура базового класса
+        pass
+
+
+def _self_signed_cert(tmp_path: Path, hostname: str) -> tuple[str, str]:
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={hostname}",
+            "-addext",
+            f"subjectAltName=DNS:{hostname}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return str(cert), str(key)
+
+
+def _start_target(handler_cls, *, cert=None, key=None, require_sni=None, sni_seen=None):
+    """Локальная мишень. С cert/require_sni ведёт себя как Caddy virtual host:
+    handshake без корректного SNI обрывается."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+
+        def _sni_callback(_conn, server_name, _ctx):
+            if sni_seen is not None:
+                sni_seen.append(server_name)
+            if server_name != require_sni:
+                raise ssl.SSLError("no server name provided")
+
+        ctx.sni_callback = _sni_callback
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return srv, thread
+
+
+def _stop(srv, thread):
+    srv.shutdown()
+    srv.server_close()
+    thread.join(timeout=5)
+
+
+def test_batch6_html_artifacts_sends_sni_when_pinned_to_ip(tmp_path, monkeypatch):
+    """HA-03: TLS с обязательным SNI (Caddy) должен работать при IP-pinning.
+
+    Мишень записывает полученный SNI. Если пиннинг снова уйдёт через URL с
+    IP-литералом, клиент не отправит SNI (server_hostname=None при
+    check_hostname=False) и узел оборвёт handshake с TLSV1_ALERT_INTERNAL_ERROR.
+    """
+    cert, key = _self_signed_cert(tmp_path, SNI_HOST)
+    sni_seen: list = []
+    handler = type("SniTarget", (_ArtifactHandler,), {"requests": []})
+    srv, thread = _start_target(handler, cert=cert, key=key, require_sni=SNI_HOST, sni_seen=sni_seen)
+    port = srv.server_address[1]
+
+    try:
+        monkeypatch.setattr(
+            html_artifacts,
+            "parse_and_validate_url",
+            lambda url: (url, SNI_HOST, port, ["127.0.0.1"]),
+        )
+        res = html_artifacts.execute([f"https://{SNI_HOST}:{port}/"], timeout=10)
+    finally:
+        _stop(srv, thread)
+
+    assert sni_seen, "клиент не отправил SNI вовсе"
+    assert set(sni_seen) == {SNI_HOST}, f"SNI отправлен неверно: {sni_seen}"
+    assert res["status"] == "success", res.get("error")
+    # self-signed цепочка не проходит проверку — контент забирается с пометкой (HA-02),
+    # но SNI при этом сохраняется и на insecure-проходе.
+    assert res["tls_verified"] is False
+    assert res["tls_error"]
+    assert res["cms_attribution"]["meta_generator"] == "Caddy 2"
+
+
+def test_batch6_html_artifacts_keeps_explicit_http_scheme(tmp_path, monkeypatch):
+    """HA-04: явный http:// не поднимается в https://; схема меняется только по 3xx."""
+    assert html_artifacts.validate(["http://example.com/path"]) == ["http://example.com/path"]
+    assert html_artifacts.validate(["HTTP://example.com/"]) == ["http://example.com/"]
+    assert html_artifacts.validate(["example.com"]) == ["https://example.com"]
+
+    handler = type("HttpOnlyTarget", (_ArtifactHandler,), {"requests": []})
+    srv, thread = _start_target(handler)
+    port = srv.server_address[1]
+
+    try:
+        monkeypatch.setattr(
+            html_artifacts,
+            "parse_and_validate_url",
+            lambda url: (url, "http-only.example.invalid", port, ["127.0.0.1"]),
+        )
+        res = html_artifacts.execute([f"http://http-only.example.invalid:{port}/"], timeout=10)
+    finally:
+        _stop(srv, thread)
+
+    assert res["status"] == "success", res.get("error")
+    assert res["target_url"].startswith("http://")
+    assert res["tls_verified"] is True
+    # Мишень слушает чистый HTTP: апгрейд схемы дал бы TLS ClientHello вместо GET.
+    assert handler.requests == ["/"]
+
+
+def test_batch6_pinned_https_connection_requires_ip_literal():
+    """HA-03: pinned_ip обязан быть IP-литералом — иначе connect уйдёт в DNS
+    и SSRF/DNS-rebinding защита обходится на этапе соединения."""
+    with pytest.raises(ValueError):
+        common_mod.PinnedHTTPSConnection("example.com", 443, pinned_ip="rebind.example.org")
+
+    conn = common_mod.PinnedHTTPSConnection("example.com", 8443, pinned_ip="93.184.216.34")
+    assert conn.pinned_ip == "93.184.216.34"
+    assert conn.host == "example.com"
+    assert conn.port == 8443

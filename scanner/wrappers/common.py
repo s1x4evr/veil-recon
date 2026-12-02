@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
+import socket
+import ssl
 import tempfile
 import time
 
@@ -126,6 +129,51 @@ def order_pins(public_ips: list[str]) -> list[str]:
     v4 = [ip for ip in public_ips if ipaddress.ip_address(ip).version == 4]
     v6 = [ip for ip in public_ips if ipaddress.ip_address(ip).version == 6]
     return v4 + v6
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HA-03: HTTPS-соединение, у которого TLS-идентичность и TCP-адрес разделены.
+
+    Классический IP-pinning через URL с IP-литералом ломает SNI: http.client
+    берёт server_hostname из host (то есть из IP), а при check_hostname=False
+    передаёт None вовсе. Узел с обязательным SNI (Caddy, nginx virtual host)
+    на handshake без SNI отвечает TLSV1_ALERT_INTERNAL_ERROR, и инструмент
+    теряет весь контент.
+
+    Здесь host остаётся настоящим именем хоста: SNI отправляется явно,
+    сертификат сверяется с именем (а не с IP), а TCP-connect выполняется строго
+    на заранее валидированный pinned IP. SNI сохраняется и на insecure-проходе
+    (HA-02), иначе self-signed узел с обязательным SNI остаётся недостижимым.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str,
+        context: ssl.SSLContext | None = None,
+        **kwargs,
+    ) -> None:
+        self._pinned_context = context if context is not None else ssl.create_default_context()
+        super().__init__(host, port, context=self._pinned_context, **kwargs)
+        # SSRF-guard: connect выполняется только на IP-литерал — повторного DNS
+        # резолвинга на этапе соединения не происходит (DNS rebinding закрыт).
+        self.pinned_ip = str(ipaddress.ip_address(pinned_ip))
+
+    # typeshed не раскрывает source_address у базового класса; аннотация без
+    # присваивания рантайм не меняет — значение ставит HTTPConnection.__init__.
+    source_address: tuple[str, int] | None
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self.pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        # Прокси/CONNECT для pinned-запросов не используется: egress — это
+        # туннель vpn-gate, а не HTTP-прокси.
+        self.sock = self._pinned_context.wrap_socket(self.sock, server_hostname=self.host)
 
 
 def success(
