@@ -50,10 +50,14 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "-sT",
         "-sV",
         "-Pn",
-        "--version-intensity", "3",
-        "--host-timeout", f"{host_timeout}s",
-        "-p", ports,
-        "-oX", "-",
+        "--version-intensity",
+        "3",
+        "--host-timeout",
+        f"{host_timeout}s",
+        "-p",
+        ports,
+        "-oX",
+        "-",
         pinned_ip,
     ]
 

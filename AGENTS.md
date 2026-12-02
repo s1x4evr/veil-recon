@@ -27,7 +27,7 @@
 
 ## Verification Commands (Definition of Done)
 - Syntax & lint: `ruff check scanner/` and `python3 -m py_compile` on modified files.
-- Static typing / config lint: `pyright scanner/`, `yamllint -c .yamllint.yaml scanner/docker-compose.yml scanner/configs/policy.yaml`, `shellcheck bootstrap-networks.sh scanner/start-scanner.sh vpn-gateway/start-vpn-gateway.sh`, `hadolint scanner/Dockerfile vpn-gateway/Dockerfile`.
+- Static typing / config lint: `pyright scanner/`, `yamllint -c .yamllint scanner/docker-compose.yml scanner/configs/policy.yaml`, `shellcheck bootstrap-networks.sh scanner/start-scanner.sh vpn-gateway/scripts/entrypoint.sh`, `hadolint scanner/Dockerfile vpn-gateway/Dockerfile`.
 - Security tests (in container): `docker exec scanner /opt/venv/bin/python3 -m pytest /opt/scanner/tests/test_security_gates.py -v`
 - Image rebuild uses compose (the image references itself as `scanner-scanner:latest`): `docker compose -f scanner/docker-compose.yml build`, never bare `docker build -t scanner:latest`.
 - MCP tool count check: `python3 -c 'import ast; t=ast.parse(open("scanner/scanner_mcp/server.py").read()); print(sum(1 for n in ast.walk(t) if isinstance(n, ast.FunctionDef) and any("tool" in ast.dump(d) for d in n.decorator_list)))'` (expected: `70`).

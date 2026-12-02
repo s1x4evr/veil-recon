@@ -91,6 +91,7 @@ from wrappers.validation import (
 # 1. Nmap & VPN Control Confirmation Gates (C1 + H4 + P3-5)
 # ==============================================================================
 
+
 def test_nmap_rejects_client_confirmed_flag():
     with pytest.raises(ValidationError, match="prohibited"):
         nmap.validate(["vuln", "1.1.1.1", "443", "--confirmed"])
@@ -155,6 +156,7 @@ def test_vpn_ctl_requires_api_token_and_confirmation_for_mutations(tmp_path: Pat
 # ==============================================================================
 # 2. USQL Password Redaction, Gitleaks Redaction & Job Retention
 # ==============================================================================
+
 
 def test_usql_does_not_leak_password_in_validation_error():
     secret_pass = "SuperSecretDbPass_991!"
@@ -373,6 +375,7 @@ def test_naabu_status_recovers_checkpointed_ports_on_worker_exit(tmp_path: Path,
 # 3. Filesystem Path Whitelist & Symlink Protection (N10)
 # ==============================================================================
 
+
 def test_validate_path_within_blocks_prefix_and_symlink_escapes(tmp_path: Path):
     allowed_dir = tmp_path / "uploads"
     allowed_dir.mkdir()
@@ -401,6 +404,7 @@ def test_gitleaks_and_exiftool_enforce_strict_path_boundaries():
 # ==============================================================================
 # 4. SSRF, IANA Special Blocks, DNS-Rebinding & IP Pinning
 # ==============================================================================
+
 
 @pytest.mark.parametrize(
     "bad_url",
@@ -464,9 +468,7 @@ def test_httpx_katana_and_nuclei_pin_hostname_to_validated_ip():
         assert h_host == "example.com"
         assert h_ip == "93.184.216.34"
 
-        n_disp, n_pin, n_host, n_clean, n_tags = nuclei_audit.validate(
-            ["https://example.com", "tech,ssl"]
-        )
+        n_disp, n_pin, n_host, n_clean, n_tags = nuclei_audit.validate(["https://example.com", "tech,ssl"])
         assert n_disp == "https://example.com"
         assert n_pin == "https://93.184.216.34"
         assert n_host == "example.com"
@@ -614,6 +616,7 @@ def test_browser_bulk_dns_and_bulk_ip_block_internal_targets():
 # 5. EASM Storage, Quotas, Refunds & False-Clean Guards
 # ==============================================================================
 
+
 def test_storage_snapshot_diff_and_ack_guards(tmp_path: Path):
     db = tmp_path / "assets.db"
     upsert_asset("example.org", asset_type="domain", ownership="verified", db_path=db)
@@ -643,10 +646,7 @@ def test_storage_snapshot_diff_and_ack_guards(tmp_path: Path):
         db_path=db,
     )
     assert res2["changed"] is True
-    assert any(
-        ev["event_type"] == "port_opened" and ev["severity"] == "high"
-        for ev in res2["events"]
-    )
+    assert any(ev["event_type"] == "port_opened" and ev["severity"] == "high" for ev in res2["events"])
 
     with pytest.raises(ValidationError):
         asset_manage.validate(["ack"])
@@ -767,23 +767,31 @@ def test_paid_apis_refund_quota_on_upstream_error(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ABUSEIPDB_API_KEY", "abuse-key")
     monkeypatch.setenv("URLSCAN_API_KEY", "urlscan-key")
 
-    with patch("tools.virustotal.get_cached_response", return_value=None), \
-         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="vt", timeout=5)):
+    with (
+        patch("tools.virustotal.get_cached_response", return_value=None),
+        patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="vt", timeout=5)),
+    ):
         res_vt = virustotal.execute(["ip_address", "1.1.1.1", "summary", True])
         assert res_vt["status"] == "error"
 
-    with patch("tools.censys_view.get_cached_response", return_value=None), \
-         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)):
+    with (
+        patch("tools.censys_view.get_cached_response", return_value=None),
+        patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)),
+    ):
         res_cv = censys_view.execute(["1.1.1.1", "1.1.1.1", True])
         assert res_cv["status"] == "error"
 
-    with patch("tools.censys_search.get_cached_response", return_value=None), \
-         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)):
+    with (
+        patch("tools.censys_search.get_cached_response", return_value=None),
+        patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="censys", timeout=5)),
+    ):
         res_cs = censys_search.execute(["services.port: 443", True])
         assert res_cs["status"] == "error"
 
-    with patch("tools.abuseipdb_check.get_cached_response", return_value=None), \
-         patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="abuse", timeout=5)):
+    with (
+        patch("tools.abuseipdb_check.get_cached_response", return_value=None),
+        patch("urllib.request.urlopen", side_effect=TimeoutExpired(cmd="abuse", timeout=5)),
+    ):
         res_ab = abuseipdb_check.execute(["1.1.1.1", "1.1.1.1", True])
         assert res_ab["status"] == "error"
 
@@ -895,18 +903,20 @@ def test_urlscan_submit_constructs_validated_result_url_from_uuid(tmp_path: Path
         resp = MagicMock()
         resp.__enter__.return_value = resp
         if req.full_url.endswith("/scan/"):
-            resp.read.return_value = json.dumps(
-                {"uuid": valid_uuid, "api": "http://169.254.169.254/evil"}
-            ).encode("utf-8")
+            resp.read.return_value = json.dumps({"uuid": valid_uuid, "api": "http://169.254.169.254/evil"}).encode(
+                "utf-8"
+            )
         else:
             resp.read.return_value = json.dumps(
                 {"page": {"ip": "93.184.216.34"}, "lists": {"ips": [], "domains": []}}
             ).encode("utf-8")
         return resp
 
-    with patch("time.sleep"), \
-         patch("wrappers.validation.check_target", return_value=(True, ["104.18.21.226"], "")), \
-         patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with (
+        patch("time.sleep"),
+        patch("wrappers.validation.check_target", return_value=(True, ["104.18.21.226"], "")),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
         res = urlscan.execute(["submit", "https://example.com"])
 
     assert res["status"] == "success"
@@ -917,24 +927,28 @@ def test_urlscan_submit_constructs_validated_result_url_from_uuid(tmp_path: Path
 def test_enrich_domain_filters_private_ips_and_detects_cloudflare():
     import ipaddress
 
-    with patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}), \
-         patch(
-             "tools.enrich_domain.resolve_all",
-             return_value=[
-                 ipaddress.ip_address("10.0.0.5"),
-                 ipaddress.ip_address("104.21.10.5"),
-             ],
-         ):
+    with (
+        patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}),
+        patch(
+            "tools.enrich_domain.resolve_all",
+            return_value=[
+                ipaddress.ip_address("10.0.0.5"),
+                ipaddress.ip_address("104.21.10.5"),
+            ],
+        ),
+    ):
         res = enrich_domain.execute(["example.com"])
         assert res["current_ip"] == "104.21.10.5"
         assert res["public_ips"] == ["104.21.10.5"]
         assert res["is_behind_cdn"] is True
 
-    with patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}), \
-         patch(
-             "tools.enrich_domain.resolve_all",
-             return_value=[ipaddress.ip_address("2606:4700:4700::1111")],
-         ):
+    with (
+        patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}),
+        patch(
+            "tools.enrich_domain.resolve_all",
+            return_value=[ipaddress.ip_address("2606:4700:4700::1111")],
+        ),
+    ):
         res6 = enrich_domain.execute(["ipv6.example.com"])
         assert res6["is_behind_cdn"] is True
 
@@ -945,9 +959,11 @@ def test_otx_execute_uses_cache_and_succeeds(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(quotas_mod, "QUOTA_FILE", str(q_file))
     monkeypatch.setattr(quotas_mod, "QUOTA_LOCK_FILE", str(q_file) + ".lock")
 
-    with patch("tools.otx.get_cached_response", return_value=None), \
-         patch("tools.otx.set_cached_response") as mock_set_cache, \
-         patch("urllib.request.urlopen") as mock_urlopen:
+    with (
+        patch("tools.otx.get_cached_response", return_value=None),
+        patch("tools.otx.set_cached_response") as mock_set_cache,
+        patch("urllib.request.urlopen") as mock_urlopen,
+    ):
         fake_resp = MagicMock()
         fake_resp.__enter__.return_value = fake_resp
         fake_resp.read.return_value = json.dumps(
@@ -972,6 +988,7 @@ def test_runbook_and_web_search_limits():
 # ==============================================================================
 # 6. Pipeline Guards, Nested Execution & MCP Payload Contract
 # ==============================================================================
+
 
 def test_enforce_max_output_and_read_limited_response():
     big = {"stdout": "A" * 5000, "returncode": 0}
@@ -1011,8 +1028,10 @@ def test_execute_nested_enforces_max_output_and_audit(tmp_path: Path, monkeypatc
     fake_tool.validate.return_value = ["1.1.1.1"]
     fake_tool.execute.return_value = {"status": "success", "stdout": "Z" * 10000}
 
-    with patch("wrappers.executor.check_tool", return_value={"timeout": 10, "max_output": 256}), \
-         patch("wrappers.executor.get_tool", return_value=fake_tool):
+    with (
+        patch("wrappers.executor.check_tool", return_value={"timeout": 10, "max_output": 256}),
+        patch("wrappers.executor.get_tool", return_value=fake_tool),
+    ):
         res = execute_nested("shodan_ip", ["1.1.1.1"], timeout=10, parent_tool="enrich_ip")
         assert res["truncated"] is True
         assert len(res["stdout"]) < 350
@@ -1040,6 +1059,7 @@ def test_mcp_call_scanner_api_forwards_timeout_in_payload():
     assert captured["path"] == "/execute"
     assert captured["payload"]["timeout"] == 200
     assert captured["socket_timeout"] == 210.0
+
 
 def test_batch3b_httpx_and_katana_restore_sni_and_report_probe_errors():
     captured: dict = {}
@@ -1130,8 +1150,10 @@ def test_batch3b_curl_size_cap_and_browser_launch_contract(monkeypatch):
         proc.returncode = 0
         return proc
 
-    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
-            patch("tools.curl.run", side_effect=fake_curl_run):
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("tools.curl.run", side_effect=fake_curl_run),
+    ):
         curl_res = curl.execute(("https://example.com/", False, []))
         assert "--max-filesize" in captured["curl_cmd"]
         assert curl_res["truncated"] is False
@@ -1152,8 +1174,10 @@ def test_batch3b_curl_size_cap_and_browser_launch_contract(monkeypatch):
         captured["browser_url"] = req.full_url
         return FakeResp()
 
-    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
-            patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
         b_res = browser.execute(["https://example.com/missing"])
         url = captured["browser_url"]
         # SC-13: supported v2 contract — blockAds as query param, stealth inside launch.
@@ -1183,10 +1207,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # либо ходят во внутреннюю сеть контура (vpn_ctl). Только у них допустим
 # vpn_required: false (SC-11); любой новый сетевой инструмент обязан быть true.
 LOCAL_ONLY_TOOLS = {
-    "nmap_status", "subfinder_status", "naabu_status", "nuclei_status",
-    "gobuster_status", "ffuf_status", "testssl_status",
-    "api_limits", "exiftool", "gitleaks", "vpn_ctl",
-    "asset_manage", "asset_snapshot", "asset_diff", "get_runbook",
+    "nmap_status",
+    "subfinder_status",
+    "naabu_status",
+    "nuclei_status",
+    "gobuster_status",
+    "ffuf_status",
+    "testssl_status",
+    "api_limits",
+    "exiftool",
+    "gitleaks",
+    "vpn_ctl",
+    "asset_manage",
+    "asset_snapshot",
+    "asset_diff",
+    "get_runbook",
 }
 
 
@@ -1322,7 +1357,7 @@ def test_batch4_ffuf_adds_sni_only_when_fuzz_absent_from_hostname():
     assert ffuf._sni_host("https://93.184.216.34/FUZZ") is None
 
     # Воркер подставляет -sni только для непустого sni_host.
-    assert 'if sni_host:' in ffuf.WORKER_TEMPLATE
+    assert "if sni_host:" in ffuf.WORKER_TEMPLATE
     assert '"-sni", sni_host' in ffuf.WORKER_TEMPLATE
 
 
@@ -1418,8 +1453,10 @@ def test_batch4_browser_keeps_diagnostics_on_waf_and_error_pages():
     ]
 
     for code, expected_status, body in cases:
-        with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
-                patch("urllib.request.urlopen", side_effect=fake_urlopen_for(code, body)):
+        with (
+            patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen_for(code, body)),
+        ):
             res = browser.execute(["https://example.com/protected"])
 
         assert res["status"] == expected_status
@@ -1433,13 +1470,13 @@ def test_batch4_browser_keeps_diagnostics_on_waf_and_error_pages():
         assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in captured["launch"]["args"]
 
     # Успешная страница остаётся компактной: html_preview не добавляется.
-    with patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")), \
-            patch(
-                "urllib.request.urlopen",
-                side_effect=fake_urlopen_for(
-                    "200", b"<html><title>Example Domain</title><body>ok</body></html>"
-                ),
-            ):
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch(
+            "urllib.request.urlopen",
+            side_effect=fake_urlopen_for("200", b"<html><title>Example Domain</title><body>ok</body></html>"),
+        ),
+    ):
         ok = browser.execute(["https://example.com/"])
 
     assert ok["status"] == "success"
