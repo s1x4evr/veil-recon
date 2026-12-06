@@ -26,6 +26,7 @@ import yaml
 from api.jobs import Job, JobManager
 from scanner_mcp import audit as mcp_audit
 from scanner_mcp import server as mcp_server
+from storage import fact_graph as fact_graph_mod
 from tools import (
     abuse_ch,
     abuseipdb_check,
@@ -47,6 +48,7 @@ from tools import (
     ffuf_status,
     gitleaks,
     gobuster_status,
+    graph_upsert as graph_upsert_tool,
     hackertarget_reverse,
     html_artifacts,
     httpx,
@@ -1231,6 +1233,9 @@ LOCAL_ONLY_TOOLS = {
     "asset_manage",
     "asset_snapshot",
     "asset_diff",
+    "graph_upsert",
+    "graph_query",
+    "graph_diff",
     "get_runbook",
 }
 
@@ -2441,3 +2446,384 @@ def test_batch8_audit_write_failure_never_raises(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "WARN" in captured.err
     assert "audit" in captured.err.lower()
+
+
+# ==============================================================================
+# Batch 9: lightweight SQLite fact graph (graph_upsert / graph_query / graph_diff)
+# ==============================================================================
+
+
+@pytest.fixture()
+def fact_graph_db(tmp_path, monkeypatch):
+    """Изолированная fact_graph БД во временном каталоге (SCANNER_FACT_GRAPH_DB)."""
+    db_file = tmp_path / "fact_graph.db"
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(db_file))
+    fact_graph_mod.init_db(db_file)
+    return db_file
+
+
+def _graph_upsert(entities=None, relations=None, **kwargs):
+    opts = {}
+    if entities:
+        opts["entities"] = entities
+    if relations:
+        opts["relations"] = relations
+    opts.update(kwargs)
+    validated = graph_upsert_tool.validate([json.dumps(opts)])
+    return graph_upsert_tool.execute([*validated])
+
+
+def test_batch9_graph_upsert_is_idempotent_and_increments_seen_count(fact_graph_db):
+    entities = [{"kind": "domain", "value": "  Example.COM ", "meta": {"tier": "prod"}}]
+    relations = [
+        {
+            "src_kind": "domain",
+            "src_value": "example.com",
+            "rel_type": "exposes_port",
+            "dst_kind": "port",
+            "dst_value": "443",
+            "source_tool": "naabu",
+            "confidence": "confirmed",
+        }
+    ]
+
+    first = _graph_upsert(entities=entities, relations=relations)
+    assert first["status"] == "success"
+    # Считаются только явные сущности; dst-узел ребра (port 443) создаётся неявно.
+    assert first["entities_upserted"] == 1
+    assert first["relations_upserted"] == 1
+
+    second = _graph_upsert(entities=entities, relations=relations)
+    assert second["entities_upserted"] == 1
+    assert second["relations_upserted"] == 1
+
+    port_root = fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)
+    assert port_root["root"] is not None  # неявно созданный dst-узел на месте
+
+    # Узел нормализован (strip+lowercase), seen_count вырос, meta смержена.
+    query = fact_graph_mod.query_graph("domain", "example.com", db_path=fact_graph_db)
+    root = query["root"]
+    assert root is not None
+    assert root["value"] == "example.com"
+    assert root["meta"] == {"tier": "prod"}
+    edge = query["edges"][0]
+    assert edge["seen_count"] == 2
+    assert edge["source_tool"] == "naabu"
+    assert edge["confidence"] == "confirmed"
+
+    # Meta merge: добавили поле — старое не потерялось.
+    _graph_upsert(entities=[{"kind": "domain", "value": "example.com", "meta": {"owner": "sec"}}])
+    root = fact_graph_mod.query_graph("domain", "example.com", db_path=fact_graph_db)["root"]
+    assert root["meta"] == {"tier": "prod", "owner": "sec"}
+
+
+def test_batch9_graph_upsert_registers_run_and_observations(fact_graph_db):
+    result = _graph_upsert(
+        entities=[{"kind": "domain", "value": "example.com"}],
+        relations=[
+            {
+                "src_kind": "domain",
+                "src_value": "example.com",
+                "rel_type": "resolves_to",
+                "dst_kind": "ip",
+                "dst_value": "198.51.100.10",
+                "source_tool": "dnsx",
+            }
+        ],
+        run_id="run-alpha",
+        target="example.com",
+        runbook="delta-watch",
+    )
+    assert result["run_id"] == "run-alpha"
+
+    with fact_graph_mod._connect(fact_graph_db) as conn:
+        run = conn.execute("SELECT * FROM scan_runs WHERE run_id = ?", ("run-alpha",)).fetchone()
+        assert run is not None
+        assert run["target"] == "example.com"
+        assert run["runbook"] == "delta-watch"
+        observations = conn.execute(
+            "SELECT COUNT(*) AS n FROM run_observations WHERE run_id = ?", ("run-alpha",)
+        ).fetchone()
+        assert observations["n"] == 1
+
+    # run_id без target/runbook — ошибка.
+    with pytest.raises(ValidationError):
+        _graph_upsert(entities=[{"kind": "ip", "value": "198.51.100.11"}], run_id="run-bad")
+
+
+def test_batch9_graph_upsert_rejects_oversized_batches(fact_graph_db):
+    entities = [{"kind": "ip", "value": f"198.51.100.{i}"} for i in range(fact_graph_mod.MAX_BATCH_ENTITIES + 1)]
+    with pytest.raises(ValidationError, match="maximum"):
+        _graph_upsert(entities=entities)
+
+
+def test_batch9_graph_query_hops_depth_and_limit(fact_graph_db):
+    # Цепочка: example.com -> 198.51.100.10 -> asn:as64496 (2 хопа от корня;
+    # значения нормализуются в lowercase).
+    relations = [
+        {
+            "src_kind": "domain",
+            "src_value": "example.com",
+            "rel_type": "resolves_to",
+            "dst_kind": "ip",
+            "dst_value": "198.51.100.10",
+            "source_tool": "dnsx",
+        },
+        {
+            "src_kind": "ip",
+            "src_value": "198.51.100.10",
+            "rel_type": "belongs_to_asn",
+            "dst_kind": "asn",
+            "dst_value": "AS64496",  # нормализуется в as64496
+            "source_tool": "bgpview",
+        },
+        {
+            "src_kind": "subdomain",
+            "src_value": "www.example.com",
+            "rel_type": "subdomain_of",
+            "dst_kind": "domain",
+            "dst_value": "example.com",
+            "source_tool": "subfinder",
+        },
+    ]
+    _graph_upsert(relations=relations)
+
+    depth1 = fact_graph_mod.query_graph("domain", "example.com", depth=1, db_path=fact_graph_db)
+    values1 = {node["value"] for node in depth1["nodes"]}
+    assert "example.com" in values1
+    assert "198.51.100.10" in values1
+    assert "as64496" not in values1  # за двумя хопам
+    assert depth1["truncated"] is False
+
+    depth2 = fact_graph_mod.query_graph("domain", "example.com", depth=2, db_path=fact_graph_db)
+    values2 = {node["value"] for node in depth2["nodes"]}
+    assert {"example.com", "198.51.100.10", "as64496", "www.example.com"} <= values2
+
+    # rel_types-фильтр.
+    filtered = fact_graph_mod.query_graph(
+        "domain", "example.com", depth=2, rel_types=["resolves_to"], db_path=fact_graph_db
+    )
+    assert all(edge["rel_type"] == "resolves_to" for edge in filtered["edges"])
+
+    # limit: усечение + truncated.
+    limited = fact_graph_mod.query_graph("domain", "example.com", depth=2, limit=1, db_path=fact_graph_db)
+    assert len(limited["edges"]) == 1
+    assert limited["truncated"] is True
+
+    # depth > 2 — отказ.
+    with pytest.raises(ValidationError, match="depth"):
+        fact_graph_mod.query_graph("domain", "example.com", depth=3, db_path=fact_graph_db)
+    # limit > 200 — отказ.
+    with pytest.raises(ValidationError, match="limit"):
+        fact_graph_mod.query_graph("domain", "example.com", limit=201, db_path=fact_graph_db)
+
+
+def test_batch9_graph_diff_added_removed_changed_between_runs(fact_graph_db):
+    base_relations = [
+        {
+            "src_kind": "domain",
+            "src_value": "example.com",
+            "rel_type": "resolves_to",
+            "dst_kind": "ip",
+            "dst_value": "198.51.100.10",
+            "source_tool": "dnsx",
+            "meta": {"ttl": 300},
+        },
+        {
+            "src_kind": "subdomain",
+            "src_value": "old.example.com",
+            "rel_type": "subdomain_of",
+            "dst_kind": "domain",
+            "dst_value": "example.com",
+            "source_tool": "subfinder",
+        },
+    ]
+    _graph_upsert(relations=base_relations, run_id="run-1", target="example.com")
+
+    head_relations = [
+        # resolves_to сменил IP → changed(dst) (не added+removed).
+        {
+            "src_kind": "domain",
+            "src_value": "example.com",
+            "rel_type": "resolves_to",
+            "dst_kind": "ip",
+            "dst_value": "198.51.100.77",
+            "source_tool": "dnsx",
+            "meta": {"ttl": 300},
+        },
+        # meta на том же ребре обновится отдельным прогоном ниже → changed(meta).
+        {
+            "src_kind": "subdomain",
+            "src_value": "mail.example.com",
+            "rel_type": "subdomain_of",
+            "dst_kind": "domain",
+            "dst_value": "example.com",
+            "source_tool": "subfinder",
+            "meta": {"verified": True},
+        },
+    ]
+    _graph_upsert(relations=head_relations, run_id="run-2", target="example.com")
+    # Прогон run-1 дополнительно наблюдает mail-ребро, чтобы в run-2 его meta
+    # изменилась на общем relation_id (changed(meta), а не added+removed).
+    _graph_upsert(
+        relations=[
+            {
+                "src_kind": "subdomain",
+                "src_value": "mail.example.com",
+                "rel_type": "subdomain_of",
+                "dst_kind": "domain",
+                "dst_value": "example.com",
+                "source_tool": "subfinder",
+                "meta": {"verified": True},
+            }
+        ],
+        run_id="run-1",
+        target="example.com",
+    )
+    _graph_upsert(
+        relations=[
+            {
+                "src_kind": "subdomain",
+                "src_value": "mail.example.com",
+                "rel_type": "subdomain_of",
+                "dst_kind": "domain",
+                "dst_value": "example.com",
+                "source_tool": "subfinder",
+                "meta": {"verified": True, "note": "mx"},
+            }
+        ],
+        run_id="run-2",
+        target="example.com",
+    )
+
+    diff = fact_graph_mod.diff_runs(target="example.com", db_path=fact_graph_db)
+    assert diff["mode"] == "runs"
+    assert diff["base_run_id"] == "run-1"
+    assert diff["head_run_id"] == "run-2"
+    summary = diff["summary"]
+    # A↔A': смена dst у того же (src, rel_type) → changed(dst) с обеих сторон
+    # (base_row с 'current' и head_row с 'previous'), т.е. 2 записи.
+    # C: смена meta на common relation_id → changed(meta).
+    # B (old.example.com): пропало в head без twin → removed.
+    assert summary["added_count"] == 0
+    assert summary["removed_count"] == 1
+    assert summary["changed_count"] == 3
+
+    changes = {(entry["src"]["value"], entry["rel_type"], entry["change"]) for entry in diff["changed"]}
+    assert ("example.com", "resolves_to", "dst") in changes
+    assert ("mail.example.com", "subdomain_of", "meta") in changes
+    # Явная проверка removed: old.example.com исчез, twin нет → removed.
+    removed_values = {entry["src"]["value"] for entry in diff["removed"]}
+    assert "old.example.com" in removed_values
+
+    # Детерминированность: повторный diff идентичен.
+    diff2 = fact_graph_mod.diff_runs(target="example.com", db_path=fact_graph_db)
+    assert diff2 == diff
+
+    # Явные run id.
+    diff_explicit = fact_graph_mod.diff_runs(
+        target="example.com", base_run_id="run-1", head_run_id="run-2", db_path=fact_graph_db
+    )
+    assert diff_explicit["summary"] == diff["summary"]
+
+    # since-режим.
+    since_diff = fact_graph_mod.diff_runs(since="2000-01-01T00:00:00+00:00", db_path=fact_graph_db)
+    assert since_diff["mode"] == "since"
+    assert since_diff["summary"]["count"] >= 1
+
+
+def test_batch9_graph_rejects_invalid_kind_and_rel_type(fact_graph_db):
+    with pytest.raises(ValidationError, match="kind"):
+        _graph_upsert(entities=[{"kind": "database", "value": "example.com"}])
+    with pytest.raises(ValidationError, match="rel_type"):
+        _graph_upsert(
+            relations=[
+                {
+                    "src_kind": "domain",
+                    "src_value": "example.com",
+                    "rel_type": "DROP_TABLE",
+                    "dst_kind": "ip",
+                    "dst_value": "198.51.100.10",
+                    "source_tool": "dnsx",
+                }
+            ]
+        )
+    with pytest.raises(ValidationError, match="confidence"):
+        _graph_upsert(
+            relations=[
+                {
+                    "src_kind": "domain",
+                    "src_value": "example.com",
+                    "rel_type": "resolves_to",
+                    "dst_kind": "ip",
+                    "dst_value": "198.51.100.10",
+                    "source_tool": "dnsx",
+                    "confidence": "certain",
+                }
+            ]
+        )
+
+
+def test_batch9_graph_sql_injection_strings_stay_data(fact_graph_db):
+    hostile_value = "example.com'; DROP TABLE entities; --"
+    hostile_target = "x'); DELETE FROM relations; --"
+
+    _graph_upsert(
+        entities=[{"kind": "domain", "value": hostile_value}],
+        target=hostile_target,
+        run_id="run-sqli",
+    )
+    _graph_upsert(entities=[{"kind": "domain", "value": "example.org"}], target=hostile_target, run_id="run-sqli-2")
+
+    # Таблицы целы, вредоносная строка — просто значение узла.
+    root = fact_graph_mod.query_graph("domain", hostile_value, db_path=fact_graph_db)
+    assert root["root"] is not None
+    # Нормализация приводит value к strip+lowercase — строка осталась данными.
+    assert root["root"]["value"] == hostile_value.lower()
+
+    # graph_diff по врачебезопасному target не executes ни во что.
+    diff = fact_graph_mod.diff_runs(target=hostile_target, db_path=fact_graph_db)
+    assert diff["mode"] == "runs"
+    with fact_graph_mod._connect(fact_graph_db) as conn:
+        n = conn.execute("SELECT COUNT(*) AS n FROM entities").fetchone()["n"]
+        assert n >= 2
+
+
+def test_batch9_graph_meta_secrets_are_redacted(fact_graph_db):
+    _graph_upsert(
+        entities=[
+            {
+                "kind": "url",
+                "value": "https://example.com/admin",
+                "meta": {
+                    "api_key": "sk-live-abcdef123456",
+                    "note": "Authorization: Bearer abcdefghijklmnop",
+                },
+            }
+        ]
+    )
+
+    with fact_graph_mod._connect(fact_graph_db) as conn:
+        row = conn.execute(
+            "SELECT meta_json FROM entities WHERE kind = ? AND value = ?",
+            ("url", "https://example.com/admin"),
+        ).fetchone()
+    stored = row["meta_json"]
+    assert "sk-live-abcdef123456" not in stored
+    assert "abcdefghijklmnop" not in stored
+    assert stored.count(redaction_mod.REDACTED) >= 2
+
+
+def test_batch9_graph_tools_registered_and_no_slot():
+    from tools.registry import TOOL_MODULES, get_tool
+
+    for name in ("graph_upsert", "graph_query", "graph_diff"):
+        assert name in TOOL_MODULES
+        definition = get_tool(name)
+        assert callable(definition.validate)
+        assert callable(definition.execute)
+        assert name in NO_SLOT_TOOLS
+
+    # graph_query MCP-обёртка отклоняет нечисловой depth до похода в API.
+    with pytest.raises(ValueError, match="integer"):
+        mcp_server.graph_query("domain", "example.com", depth="deep")  # type: ignore[arg-type]

@@ -303,6 +303,7 @@ RUN set -eux; \
 
 COPY api /opt/scanner/api
 COPY configs /opt/scanner/configs
+COPY storage /opt/scanner/storage
 COPY wrappers /opt/scanner/wrappers
 COPY tools /opt/scanner/tools
 COPY tests /opt/scanner/tests

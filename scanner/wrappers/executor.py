@@ -34,6 +34,9 @@ NO_SLOT_TOOLS = {
     "asset_manage",
     "asset_snapshot",
     "asset_diff",
+    "graph_upsert",
+    "graph_query",
+    "graph_diff",
     "get_runbook",
     "nmap_status",
     "naabu_status",
@@ -155,7 +158,7 @@ def execute_nested(
             "timeout": effective_timeout,
         })
 
-        result = definition.execute(validated_args, timeout=effective_timeout)
+        result = definition.execute([*validated_args], timeout=effective_timeout)
         result = _enforce_max_output(result, max_output)
 
         audit({
@@ -241,7 +244,7 @@ def execute(
                 )
             else:
                 result = definition.execute(
-                    validated_args,
+                    [*validated_args],
                     timeout=effective_timeout,
                 )
 

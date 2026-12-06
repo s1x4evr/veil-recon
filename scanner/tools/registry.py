@@ -105,6 +105,9 @@ TOOL_MODULES = {
     "asset_manage": "tools.asset_manage",
     "asset_snapshot": "tools.asset_snapshot",
     "asset_diff": "tools.asset_diff",
+    "graph_upsert": "tools.graph_upsert",
+    "graph_query": "tools.graph_query",
+    "graph_diff": "tools.graph_diff",
     "get_runbook": "tools.runbook",
     "nmap_status": "tools.nmap_status",
 }

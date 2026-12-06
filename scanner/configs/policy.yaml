@@ -2,7 +2,8 @@
 # падении туннеля WARP/amneziaWG запрос иначе уходит напрямую с реальным IP хоста
 # (утечка идентичности оператора + обход egress-политики vpn-gateway).
 # false остаётся только у локальных инструментов: *_status (читают локальные job-
-# файлы), asset_*, get_runbook, api_limits, exiftool, gitleaks (файловая работа) и
+# файлы), asset_*, graph_* (SQLite-граф фактов), get_runbook, api_limits,
+# exiftool, gitleaks (файловая работа) и
 # vpn_ctl (обращение к vpn-gateway внутри внутренней сети, не внешний egress).
 tools:
 
@@ -507,6 +508,30 @@ tools:
     risk: low
 
   asset_diff:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_upsert:
+    enabled: true
+    timeout: 15
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_query:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_diff:
     enabled: true
     timeout: 10
     max_timeout: 30

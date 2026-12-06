@@ -1464,6 +1464,125 @@ def asset_diff(
     return execute_tool("asset_diff", cmd_args)
 
 
+# ============================================================
+# Fact Graph: lightweight SQLite facts & delta diffs (Batch 9)
+# ============================================================
+
+
+@mcp.tool()
+def graph_upsert(
+    entities: list[dict] | None = None,
+    relations: list[dict] | None = None,
+    run_id: str | None = None,
+    target: str | None = None,
+    runbook: str | None = None,
+) -> str:
+    """Idempotently upsert facts (entities) and links (relations) into the SQLite fact graph.
+
+    Existing entities/relations are updated in place (last_seen, seen_count++, merged
+    meta); secrets in meta are redacted before storage. Pass run_id to register a
+    scan run and record observed relations for later graph_diff.
+
+    Args:
+        entities: List of {kind, value, meta?}; kind ∈ domain|subdomain|ip|asn|port|
+          service|cert|org|url. Max 500 per call.
+        relations: List of {src_kind, src_value, rel_type, dst_kind, dst_value,
+          source_tool, confidence?, meta?}; rel_type ∈ resolves_to|belongs_to_asn|
+          exposes_port|runs_service|serves_cert|redirects_to|hosts_url|owned_by|
+          subdomain_of; confidence ∈ confirmed|inferred (default inferred). Max 500.
+        run_id: Optional scan run identifier (requires target or runbook).
+        target: Optional target associated with run_id.
+        runbook: Optional runbook name associated with run_id.
+    """
+    opts: dict = {}
+    if entities:
+        opts["entities"] = entities
+    if relations:
+        opts["relations"] = relations
+    if run_id:
+        opts["run_id"] = str(run_id).strip()
+    if target:
+        opts["target"] = str(target).strip()
+    if runbook:
+        opts["runbook"] = str(runbook).strip()
+    if not opts.get("entities") and not opts.get("relations"):
+        raise ValueError("At least one of 'entities' or 'relations' is required.")
+    return execute_tool("graph_upsert", [json.dumps(opts, ensure_ascii=False)])
+
+
+def _graph_int(value, field: str) -> int:
+    """Безопасная конвертация числовых параметров graph_* в int ( Friendly ошибка )."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Parameter '{field}' must be an integer") from None
+
+
+@mcp.tool()
+def graph_query(
+    kind: str,
+    value: str,
+    depth: int = 1,
+    rel_types: list[str] | None = None,
+    since: str | None = None,
+    limit: int = 50,
+) -> str:
+    """Traverse the fact graph from a root (kind, value) within depth 1-2 hops.
+
+    Args:
+        kind: Root entity kind ('domain', 'subdomain', 'ip', 'asn', 'port',
+          'service', 'cert', 'org', 'url').
+        value: Root entity value (normalized: strip + lowercase).
+        depth: Hop depth, 1 or 2 (values > 2 are rejected).
+        rel_types: Optional list of relation types to follow.
+        since: Optional ISO-8601 filter (only relations last seen at/after).
+        limit: Max edges returned (default 50, maximum 200).
+    """
+    opts: dict = {
+        "kind": kind,
+        "value": value,
+        "depth": _graph_int(depth, "depth"),
+        "limit": _graph_int(limit, "limit"),
+    }
+    if rel_types:
+        opts["rel_types"] = [str(item) for item in rel_types]
+    if since:
+        opts["since"] = str(since).strip()
+    return execute_tool("graph_query", [json.dumps(opts, ensure_ascii=False)])
+
+
+@mcp.tool()
+def graph_diff(
+    target: str | None = None,
+    base_run_id: str | None = None,
+    head_run_id: str | None = None,
+    since: str | None = None,
+) -> str:
+    """Deterministic delta-diff between two graph scan runs (or everything after `since`).
+
+    Without explicit run ids, the two latest scan_runs for `target` are used.
+    Returns added/removed/changed relations plus summary counts.
+
+    Args:
+        target: Target associated with the scan runs (mutually exclusive with since).
+        base_run_id: Older run id (must be paired with head_run_id).
+        head_run_id: Newer run id (must be paired with base_run_id).
+        since: ISO-8601 timestamp — list all relations updated at/after it.
+    """
+    opts: dict = {}
+    if target:
+        opts["target"] = str(target).strip()
+    if base_run_id:
+        opts["base_run_id"] = str(base_run_id).strip()
+    if head_run_id:
+        opts["head_run_id"] = str(head_run_id).strip()
+    if since:
+        opts["since"] = str(since).strip()
+    if not opts.get("since") and not opts.get("target"):
+        raise ValueError("Either 'target' or 'since' is required.")
+    return execute_tool("graph_diff", [json.dumps(opts, ensure_ascii=False)])
+
+
 @mcp.tool()
 def get_runbook(
     name: str | None = None,
