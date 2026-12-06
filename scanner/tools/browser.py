@@ -66,10 +66,21 @@ MAX_BROWSER_SCREENSHOT_BYTES = 5 * 1024 * 1024  # 5 MB
 # (старые — первыми), чтобы скриншоты не забили disk на volume обмена.
 SCREENSHOT_RETENTION_DAYS = 7
 SCREENSHOT_MAX_TOTAL_BYTES = 500 * 1024 * 1024  # 500 MB
-# Запрошенный viewport фиксируется в метаданных ответа (browserless /screenshot
-# принимает width/height как query-параметры; при неподдержке — игнорируются).
-SCREENSHOT_VIEWPORT_WIDTH = 1440
-SCREENSHOT_VIEWPORT_HEIGHT = 900
+
+
+# Batch 8.1: browserless v2 /screenshot принимает в query ТОЛЬКО `launch` и
+# `blockAds` (width/height/type → 400 "must NOT have additional properties"),
+# а puppeteer-опции — в JSON body через объект `options` (fullPage/type/quality;
+# viewport в схеме отсутствует). Реальный размер PNG читается из IHDR-заголовка.
+def _png_ihdr_size(png: bytes) -> tuple[int, int] | None:
+    """(width, height) из PNG IHDR; None если заголовок не распознан."""
+    if len(png) >= 24 and png[12:16] == b"IHDR":
+        width = int.from_bytes(png[16:20], "big")
+        height = int.from_bytes(png[20:24], "big")
+        if width > 0 and height > 0:
+            return width, height
+    return None
+
 
 BROWSER_FETCH_OPTION_KEYS = {"screenshot", "full_page"}
 
@@ -453,15 +464,16 @@ def _screenshot_request(
     """
     shot_payload = dict(payload)
     if full_page:
-        # Puppeteer page.screenshot опция; self-hosted browserless v2 принимает её в теле.
-        shot_payload["fullPage"] = True
+        # Batch 8.1: browserless v2 — puppeteer-опции только внутри объекта
+        # `options` в теле; top-level fullPage → 400, query width/height → 400.
+        shot_payload["options"] = {"fullPage": True}
 
+    # Batch 8.1: валидные query-параметры /screenshot в v2 — только launch и
+    # blockAds (см. schema-проверку живого browserless: width/height/type → 400).
     query = urllib.parse.urlencode(
         {
             "launch": json.dumps(launch, separators=(",", ":")),
             "blockAds": "true",
-            "width": str(SCREENSHOT_VIEWPORT_WIDTH),
-            "height": str(SCREENSHOT_VIEWPORT_HEIGHT),
         }
     )
     endpoint = f"{BROWSER_API_URL.rstrip('/')}/screenshot?{query}"
@@ -512,10 +524,11 @@ def _screenshot_request(
                 "screenshot_sha256": saved["sha256"],
                 "screenshot_bytes": saved["bytes"],
                 "screenshot_full_page": full_page,
-                "viewport": {
-                    "width": SCREENSHOT_VIEWPORT_WIDTH,
-                    "height": SCREENSHOT_VIEWPORT_HEIGHT,
-                },
+                "viewport": (
+                    {"width": size[0], "height": size[1]}
+                    if (size := _png_ihdr_size(png))
+                    else {"width": None, "height": None}
+                ),
                 "artifact_note": (
                     "PNG лежит в общем volume osint-uploads: в контейнере scanner "
                     "/opt/data/uploads/screenshots/..., у Hermes — /opt/data/uploads/screenshots/... "

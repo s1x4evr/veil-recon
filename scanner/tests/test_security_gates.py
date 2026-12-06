@@ -2090,7 +2090,15 @@ def test_batch7_favicon_hash_normalizes_scheme_case(monkeypatch):
 
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_PNG_BYTES = _PNG_MAGIC + b"\x00" * 2048
+# Fake PNG с валидным IHDR (1440x900) — _png_ihdr_size читает реальные размеры.
+_PNG_BYTES = (
+    _PNG_MAGIC
+    + (16).to_bytes(4, "big")
+    + b"IHDR"
+    + (1440).to_bytes(4, "big")
+    + (900).to_bytes(4, "big")
+    + b"\x00" * 2032
+)
 
 
 def _fake_browserless_resp(body: bytes, code: str = "200"):
@@ -2130,10 +2138,14 @@ def test_batch8_browser_fetch_screenshot_saves_png_with_metadata(tmp_path, monke
     assert res["status"] == "success", res.get("error")
     assert res["mode"] == "screenshot"
 
-    # Тот же browserless-контракт: /screenshot endpoint, launch с IP-пиннингом цели.
+    # Batch 8.1 — контракт browserless v2 /screenshot: query содержит ТОЛЬКО
+    # launch и blockAds (width/height/type дают 400), puppeteer-опции — в body.options.
     assert "/screenshot" in captured["url"]
-    assert captured["body"]["fullPage"] is True
+    assert "fullPage" not in captured["body"], "fullPage должен быть внутри options, не top-level"
+    assert captured["body"]["options"] == {"fullPage": True}
     query = urllib.parse.parse_qs(urllib.parse.urlparse(captured["url"]).query)
+    assert set(query.keys()) == {"launch", "blockAds"}, f"лишние query-параметры: {sorted(query)}"
+    assert query["blockAds"] == ["true"]
     launch = json.loads(query["launch"][0])
     args_blob = " ".join(launch.get("args", []))
     assert "--host-resolver-rules=MAP example.com 93.184.216.34" in args_blob
@@ -2151,8 +2163,8 @@ def test_batch8_browser_fetch_screenshot_saves_png_with_metadata(tmp_path, monke
     # Метаданные артефакта в ответе; base64 в JSON намеренно отсутствует.
     assert res["screenshot_sha256"] == digest
     assert res["screenshot_bytes"] == len(_PNG_BYTES)
-    assert res["viewport"]["width"] == browser.SCREENSHOT_VIEWPORT_WIDTH
-    assert res["viewport"]["height"] == browser.SCREENSHOT_VIEWPORT_HEIGHT
+    # Реальный размер PNG читается из IHDR (viewport как query v2 не поддерживает).
+    assert res["viewport"] == {"width": 1440, "height": 900}
     assert not any("base64" in k for k in res)
     assert len(json.dumps(res)) < 2000
 
