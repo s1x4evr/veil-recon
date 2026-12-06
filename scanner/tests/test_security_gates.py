@@ -2845,6 +2845,59 @@ def test_batch92_mcp_curl_serializes_non_string_args(monkeypatch):
     assert serialized == ["True", "5", "https://example.com"]
 
 
+@pytest.mark.parametrize("head_only", [False, True])
+def test_batch92_mcp_curl_real_pipeline_no_string_args_error(tmp_path: Path, monkeypatch, head_only):
+    """Сквозная регрессия продакшн-бага: реальная MCP-функция curl(url=..., head_only=...)
+    проходит полную цепочку MCP -> call_scanner_api -> executor.execute -> tools.curl.
+    validate()/execute() и не должны встречать «All arguments must be strings».
+
+    Баг: executor разворачивал типизированный tuple (url, is_head, headers) из
+    validate() через [*validated_args] в list, curl.execute() снова уходил в
+    валидатор и падал — даже при вызове curl(url=...) БЕЗ каких-либо флагов.
+    """
+    from contextlib import nullcontext
+
+    from wrappers import executor as executor_mod
+
+    monkeypatch.setenv("SKIP_VPN_ROUTE_CHECK", "1")
+    monkeypatch.setattr(common_mod, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(common_mod, "LOG_FILE", tmp_path / "logs" / "audit.jsonl")
+
+    captured: dict = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = list(command)
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = "HTTP/2 200\r\ncontent-type: text/html\r\n"
+        proc.stderr = ""
+        return proc
+
+    def fake_request(method, path, payload=None, timeout=40.0):
+        # HTTP-слой заменяем, пайплайн исполнения — НАСТОЯЩИЙ executor.execute.
+        assert method == "POST" and path == "/execute"
+        assert isinstance(payload, dict)
+        return executor_mod.execute(payload["tool"], payload["args"], timeout=payload.get("timeout"))
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    with (
+        patch("wrappers.executor.check_tool", return_value={"timeout": 30, "max_timeout": 60, "max_output": 0}),
+        patch("wrappers.executor.execution_slot", lambda ttl=None: nullcontext()),
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("tools.curl.run", side_effect=fake_run),
+    ):
+        result = mcp_server.curl(url="https://oilnet.ftp.sh/", head_only=head_only)
+
+    assert "All arguments must be strings" not in result, result
+    parsed = json.loads(result)
+    assert parsed["status"] == "success", parsed
+
+    command = captured["command"]
+    assert command[-1] == "https://oilnet.ftp.sh/"
+    assert ("--head" in command) is head_only
+
+
 def test_batch92_browser_screenshot_sets_window_size(tmp_path, monkeypatch):
     """Batch 9.2: /screenshot эмулирует живой browserless v2 — 1280px окно даёт
     viewport ~1280×(≤800), а не дефолтные обрезанные 780/945; HTTP 400 не возвращается."""

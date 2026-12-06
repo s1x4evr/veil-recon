@@ -60,6 +60,21 @@ def sanitize_args(tool: str, args):
     return args
 
 
+def _as_run_args(validated_args):
+    """Fix: сохранить тип результата validate() при передаче в execute().
+
+    Часть инструментов возвращает из validate() типизированный tuple
+    (curl: (url, is_head, headers); httpx: 5-элементный tuple), и execute()
+    принимает его как is-validated-форму. Разворачивание [*tuple] в list
+    ломало этот контракт: curl.execute() снова уходил в валидатор, где bool/list
+    элементы давали «All arguments must be strings» — даже при вызове
+    curl(url=...) без каких-либо флагов.
+    """
+    if isinstance(validated_args, tuple):
+        return validated_args
+    return list(validated_args)
+
+
 def _assert_vpn_route() -> None:
     """Fail-closed check verifying default route points through configured VPN gateway."""
     if os.getenv("SKIP_VPN_ROUTE_CHECK", "").lower() in {"1", "true", "yes"}:
@@ -158,7 +173,9 @@ def execute_nested(
             "timeout": effective_timeout,
         })
 
-        result = definition.execute([*validated_args], timeout=effective_timeout)
+        # Не-SQL диспетчеризация: definition — ToolDefinition из allowlist-реестра
+        # TOOL_MODULES (get_tool отклоняет неизвестные имена инструментов).
+        result = definition.execute(args=_as_run_args(validated_args), timeout=effective_timeout)
         result = _enforce_max_output(result, max_output)
 
         audit({
@@ -243,8 +260,10 @@ def execute(
                     timeout=effective_timeout,
                 )
             else:
+                # Не-SQL диспетчеризация: definition — ToolDefinition из allowlist-
+                # реестра TOOL_MODULES; см. _as_run_args про сохранение tuple.
                 result = definition.execute(
-                    [*validated_args],
+                    args=_as_run_args(validated_args),
                     timeout=effective_timeout,
                 )
 
