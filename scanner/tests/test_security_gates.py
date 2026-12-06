@@ -3004,22 +3004,35 @@ def test_batch10_nmap_quick_profile_is_warp_safe_connect_scan():
 
 
 def test_batch10_nmap_syn_proxy_heuristic_many_open_ports():
-    ports = list(range(1, 102))  # 101 открытых — больше порога 100
+    # 99 из 100 открытых (--top-ports 100 через WARP) — выше порога 25.
+    ports = list(range(1, 100))
     degraded = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports)}])
     assert degraded["degraded"] is True
-    assert degraded["degraded_reason"] == "possible_syn_proxy_false_positives"
+    assert any("possible_syn_proxy_false_positives" in reason for reason in degraded["degraded_reasons"])
     assert "SYN-proxy" in degraded["warning"]
+    # Ровно 25 открытых — уже порог (>= 25).
+    assert nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(list(range(1, 26)))}])["degraded"] is True
+    # 24 открытых без tcpwrapped — ниже порога → чисто, но флаг выставляется явно.
+    clean = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(list(range(1, 25)))}])
+    assert clean["degraded"] is False
+    assert clean["degraded_reasons"] == []
+    assert "warning" not in clean
 
 
 def test_batch10_nmap_syn_proxy_heuristic_tcpwrapped_majority():
     ports = list(range(1, 11))  # 10 открытых
     # >80% tcpwrapped → деградация.
     degraded = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports, tcpwrapped=9)}])
-    assert degraded["degraded_reason"] == "possible_syn_proxy_false_positives"
+    assert degraded["degraded"] is True
+    assert any("tcpwrapped_majority" in reason for reason in degraded["degraded_reasons"])
     # Ровно 80% — ещё не >80% → чисто.
-    assert nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports, tcpwrapped=8)}]) == {}
+    eighty = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports, tcpwrapped=8)}])
+    assert eighty["degraded"] is False
+    assert eighty["degraded_reasons"] == []
     # Меньше 10 портов при любом tcpwrapped → чисто.
-    assert nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout([22, 80], tcpwrapped=2)}]) == {}
+    few = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout([22, 80], tcpwrapped=2)}])
+    assert few["degraded"] is False
+    assert few["degraded_reasons"] == []
 
 
 def test_batch10_nmap_status_flags_syn_proxy_on_finished_job(tmp_path, monkeypatch):
@@ -3042,7 +3055,7 @@ def test_batch10_nmap_status_flags_syn_proxy_on_finished_job(tmp_path, monkeypat
     res = nmap_status.execute([job_id])
     assert res["status"] == "finished"
     assert res["degraded"] is True
-    assert res["degraded_reason"] == "possible_syn_proxy_false_positives"
+    assert any("possible_syn_proxy_false_positives" in reason for reason in res["degraded_reasons"])
     assert "naabu connect-scan" in res["warning"]
 
 

@@ -461,9 +461,9 @@ SYN_PROXY_WARNING = (
     "verify with naabu connect-scan or targeted -sT -sV."
 )
 
-# Пороги эвристики: >100 открытых портов на хосте ЛИБО >=10 открытых портов,
+# Пороги эвристики: >=25 открытых портов на хосте ЛИБО >=10 открытых портов,
 # из которых >80% — tcpwrapped (ложные open от SYN-proxy/firewall).
-SYN_PROXY_MAX_OPEN_PORTS = 100
+SYN_PROXY_HIGH_OPEN_COUNT = 25
 SYN_PROXY_MIN_OPEN_PORTS = 10
 SYN_PROXY_TCPWRAPPED_RATIO = 0.8
 
@@ -493,20 +493,23 @@ def parse_open_ports(results: list) -> tuple[int, int]:
 def syn_proxy_degraded(results: list) -> dict:
     """Эвристика SYN-прокси / ложных open (Batch 10, NM-02).
 
-    Возвращает пустой dict для чистого прогона; иначе
-    ``{degraded, degraded_reason, warning}`` для добавления в итоговый ответ.
+    Всегда возвращает ``{degraded, degraded_reasons}`` для явного флага в
+    каждом завершённом ответе; при деградации добавляет ``warning``
+    (по аналогии с ``testssl`` / ``enrich_domain``).
     """
     open_count, tcpwrapped_count = parse_open_ports(results)
-    degraded = open_count > SYN_PROXY_MAX_OPEN_PORTS or (
-        open_count >= SYN_PROXY_MIN_OPEN_PORTS and tcpwrapped_count > open_count * SYN_PROXY_TCPWRAPPED_RATIO
-    )
-    if not degraded:
-        return {}
-    return {
-        "degraded": True,
-        "degraded_reason": "possible_syn_proxy_false_positives",
-        "warning": SYN_PROXY_WARNING,
-    }
+    reasons: list[str] = []
+    if open_count >= SYN_PROXY_HIGH_OPEN_COUNT:
+        reasons.append(f"possible_syn_proxy_false_positives: {open_count} open ports")
+    if (
+        open_count >= SYN_PROXY_MIN_OPEN_PORTS
+        and tcpwrapped_count > open_count * SYN_PROXY_TCPWRAPPED_RATIO
+    ):
+        reasons.append(f"tcpwrapped_majority: {tcpwrapped_count}/{open_count} open ports")
+    block: dict[str, object] = {"degraded": bool(reasons), "degraded_reasons": reasons}
+    if reasons:
+        block["warning"] = SYN_PROXY_WARNING
+    return block
 
 
 def pre_validated_execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
