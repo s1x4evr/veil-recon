@@ -252,7 +252,9 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
             b64_encoded = codecs.encode(data, "base64")
             shodan_mmh3 = mmh3.hash(b64_encoded)
-            md5_hash = hashlib.md5(data).hexdigest()
+            # MD5 здесь — некриптографический fingerprint фавиконки (дедупликация),
+            # usedforsecurity=False объявляет это явно и совместимо с FIPS-сборками.
+            md5_hash = hashlib.new("md5", data, usedforsecurity=False).hexdigest()
             sha256_hash = hashlib.sha256(data).hexdigest()
 
             return {
