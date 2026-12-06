@@ -711,60 +711,30 @@ def diff_runs(
         base_rels = _run_observation_relations(conn, base_run["run_id"])
         head_rels = _run_observation_relations(conn, head_run["run_id"])
 
-        common_ids = set(base_rels) & set(head_rels)
-        head_only_ids = set(head_rels) - set(base_rels)
-        base_only_ids = set(base_rels) - set(head_rels)
-
         added: list[dict] = []
         removed: list[dict] = []
         changed: list[dict] = []
 
-        for rel_id in sorted(head_only_ids):
-            head_row = head_rels[rel_id]
-            twin = [
-                (b_id, b)
-                for b_id, b in base_rels.items()
-                if b["src_id"] == head_row["src_id"] and b["rel_type"] == head_row["rel_type"] and b_id != rel_id
-            ]
-            if twin:
-                entry = _relation_diff_dict(head_row)
-                entry["change"] = "dst"
-                entry["previous"] = [
-                    {"dst": {"kind": b["dst_kind"], "value": b["dst_value"]}, "relation_id": b_id}
-                    for b_id, b in sorted(twin, key=lambda pair: pair[0])
-                ]
-                changed.append(entry)
-            else:
-                added.append(_relation_diff_dict(head_row))
+        # Строгая разность множеств по relation_id: идентичность ребра —
+        # (src_id, rel_type, dst_id). Смена dst — это added+removed, а не
+        # «переброс» в changed: иначе двойной учёт на мультизначных связях.
+        for rel_id in sorted(set(head_rels) - set(base_rels)):
+            added.append(_relation_diff_dict(head_rels[rel_id]))
 
-        for rel_id in sorted(base_only_ids):
-            base_row = base_rels[rel_id]
-            twin = [
-                (h_id, h)
-                for h_id, h in head_rels.items()
-                if h["src_id"] == base_row["src_id"] and h["rel_type"] == base_row["rel_type"] and h_id != rel_id
-            ]
-            if twin:
-                entry = _relation_diff_dict(base_row)
-                entry["change"] = "dst"
-                entry["current"] = [
-                    {"dst": {"kind": h["dst_kind"], "value": h["dst_value"]}, "relation_id": h_id}
-                    for h_id, h in sorted(twin, key=lambda pair: pair[0])
-                ]
-                changed.append(entry)
-            else:
-                removed.append(_relation_diff_dict(base_row))
+        for rel_id in sorted(set(base_rels) - set(head_rels)):
+            removed.append(_relation_diff_dict(base_rels[rel_id]))
 
-        for rel_id in sorted(common_ids):
+        # changed — только рёбра, присутствующие в ОБОИХ прогонах, у которых
+        # изменился снапшот meta_json (сравнение по наблюдениям, а не по
+        # текущему состоянию рёбра: иначе base и head видели бы одну строку).
+        for rel_id in sorted(set(base_rels) & set(head_rels)):
             base_row = base_rels[rel_id]
             head_row = head_rels[rel_id]
-            # Meta сравнивается по снапшотам наблюдений (а не по текущему
-            # состоянию рёбра): иначе base и head видели бы одну и ту же строку.
             if base_row["obs_meta_json"] != head_row["obs_meta_json"]:
                 entry = _relation_diff_dict(head_row)
                 entry["change"] = "meta"
-                entry["meta_base"] = _load_meta(base_row["obs_meta_json"])
-                entry["meta_head"] = _load_meta(head_row["obs_meta_json"])
+                entry["previous_meta"] = _load_meta(base_row["obs_meta_json"])
+                entry["current_meta"] = _load_meta(head_row["obs_meta_json"])
                 changed.append(entry)
 
         added.sort(key=_sort_key)

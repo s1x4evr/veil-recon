@@ -2619,112 +2619,90 @@ def test_batch9_graph_query_hops_depth_and_limit(fact_graph_db):
 
 
 def test_batch9_graph_diff_added_removed_changed_between_runs(fact_graph_db):
-    base_relations = [
-        {
-            "src_kind": "domain",
-            "src_value": "example.com",
-            "rel_type": "resolves_to",
-            "dst_kind": "ip",
-            "dst_value": "198.51.100.10",
-            "source_tool": "dnsx",
-            "meta": {"ttl": 300},
-        },
-        {
-            "src_kind": "subdomain",
-            "src_value": "old.example.com",
-            "rel_type": "subdomain_of",
-            "dst_kind": "domain",
-            "dst_value": "example.com",
-            "source_tool": "subfinder",
-        },
-    ]
-    _graph_upsert(relations=base_relations, run_id="run-1", target="example.com")
-
-    head_relations = [
-        # resolves_to сменил IP → changed(dst) (не added+removed).
-        {
-            "src_kind": "domain",
-            "src_value": "example.com",
-            "rel_type": "resolves_to",
-            "dst_kind": "ip",
-            "dst_value": "198.51.100.77",
-            "source_tool": "dnsx",
-            "meta": {"ttl": 300},
-        },
-        # meta на том же ребре обновится отдельным прогоном ниже → changed(meta).
-        {
-            "src_kind": "subdomain",
-            "src_value": "mail.example.com",
-            "rel_type": "subdomain_of",
-            "dst_kind": "domain",
-            "dst_value": "example.com",
-            "source_tool": "subfinder",
-            "meta": {"verified": True},
-        },
-    ]
-    _graph_upsert(relations=head_relations, run_id="run-2", target="example.com")
-    # Прогон run-1 дополнительно наблюдает mail-ребро, чтобы в run-2 его meta
-    # изменилась на общем relation_id (changed(meta), а не added+removed).
+    # Сценарий A: смена dst (198.51.100.1 → 198.51.100.2) — это строгая
+    # разность множеств: added + removed, НИКАКОГО «переброса» в changed.
     _graph_upsert(
         relations=[
             {
-                "src_kind": "subdomain",
-                "src_value": "mail.example.com",
-                "rel_type": "subdomain_of",
-                "dst_kind": "domain",
-                "dst_value": "example.com",
-                "source_tool": "subfinder",
-                "meta": {"verified": True},
+                "src_kind": "domain",
+                "src_value": "example.org",
+                "rel_type": "resolves_to",
+                "dst_kind": "ip",
+                "dst_value": "198.51.100.1",
+                "source_tool": "dnsx",
+                "meta": {"ttl": 300},
             }
         ],
-        run_id="run-1",
-        target="example.com",
+        run_id="run-a1",
+        target="example.org",
     )
     _graph_upsert(
         relations=[
             {
-                "src_kind": "subdomain",
-                "src_value": "mail.example.com",
-                "rel_type": "subdomain_of",
-                "dst_kind": "domain",
-                "dst_value": "example.com",
-                "source_tool": "subfinder",
-                "meta": {"verified": True, "note": "mx"},
+                "src_kind": "domain",
+                "src_value": "example.org",
+                "rel_type": "resolves_to",
+                "dst_kind": "ip",
+                "dst_value": "198.51.100.2",
+                "source_tool": "dnsx",
+                "meta": {"ttl": 300},
             }
         ],
-        run_id="run-2",
+        run_id="run-a2",
+        target="example.org",
+    )
+
+    diff_a = fact_graph_mod.diff_runs(
+        target="example.org", base_run_id="run-a1", head_run_id="run-a2", db_path=fact_graph_db
+    )
+    summary_a = diff_a["summary"]
+    assert summary_a["added_count"] == 1
+    assert summary_a["removed_count"] == 1
+    assert summary_a["changed_count"] == 0
+    assert {entry["dst"]["value"] for entry in diff_a["added"]} == {"198.51.100.2"}
+    assert {entry["dst"]["value"] for entry in diff_a["removed"]} == {"198.51.100.1"}
+
+    # Сценарий B: meta на том же ребре (общий relation_id) между прогонами —
+    # единственное основание для changed, с previous_meta/current_meta.
+    mail = {
+        "src_kind": "subdomain",
+        "src_value": "mail.example.com",
+        "rel_type": "subdomain_of",
+        "dst_kind": "domain",
+        "dst_value": "example.com",
+        "source_tool": "subfinder",
+    }
+    _graph_upsert(
+        relations=[{**mail, "meta": {"verified": True}}],
+        run_id="run-b1",
+        target="example.com",
+    )
+    _graph_upsert(
+        relations=[{**mail, "meta": {"verified": True, "note": "mx"}}],
+        run_id="run-b2",
         target="example.com",
     )
 
-    diff = fact_graph_mod.diff_runs(target="example.com", db_path=fact_graph_db)
+    diff = fact_graph_mod.diff_runs(
+        target="example.com", base_run_id="run-b1", head_run_id="run-b2", db_path=fact_graph_db
+    )
     assert diff["mode"] == "runs"
-    assert diff["base_run_id"] == "run-1"
-    assert diff["head_run_id"] == "run-2"
+    assert diff["base_run_id"] == "run-b1"
+    assert diff["head_run_id"] == "run-b2"
     summary = diff["summary"]
-    # A↔A': смена dst у того же (src, rel_type) → changed(dst) с обеих сторон
-    # (base_row с 'current' и head_row с 'previous'), т.е. 2 записи.
-    # C: смена meta на common relation_id → changed(meta).
-    # B (old.example.com): пропало в head без twin → removed.
     assert summary["added_count"] == 0
-    assert summary["removed_count"] == 1
-    assert summary["changed_count"] == 3
+    assert summary["removed_count"] == 0
+    assert summary["changed_count"] == 1
 
-    changes = {(entry["src"]["value"], entry["rel_type"], entry["change"]) for entry in diff["changed"]}
-    assert ("example.com", "resolves_to", "dst") in changes
-    assert ("mail.example.com", "subdomain_of", "meta") in changes
-    # Явная проверка removed: old.example.com исчез, twin нет → removed.
-    removed_values = {entry["src"]["value"] for entry in diff["removed"]}
-    assert "old.example.com" in removed_values
+    entry = diff["changed"][0]
+    assert entry["change"] == "meta"
+    assert entry["src"]["value"] == "mail.example.com"
+    assert entry["previous_meta"] == {"verified": True}
+    assert entry["current_meta"] == {"verified": True, "note": "mx"}
 
     # Детерминированность: повторный diff идентичен.
     diff2 = fact_graph_mod.diff_runs(target="example.com", db_path=fact_graph_db)
     assert diff2 == diff
-
-    # Явные run id.
-    diff_explicit = fact_graph_mod.diff_runs(
-        target="example.com", base_run_id="run-1", head_run_id="run-2", db_path=fact_graph_db
-    )
-    assert diff_explicit["summary"] == diff["summary"]
 
     # since-режим.
     since_diff = fact_graph_mod.diff_runs(since="2000-01-01T00:00:00+00:00", db_path=fact_graph_db)
