@@ -2,12 +2,15 @@
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 # mcp ставится только в контейнерный venv (requirements.txt) — на хосте его нет.
 from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+
+from scanner_mcp import audit as mcp_audit
 
 API_URL = os.environ.get(
     "SCANNER_API_URL",
@@ -47,49 +50,109 @@ mcp = FastMCP(
 # ============================================================
 
 
+def _audit_describe(method: str, path: str, payload: dict | None) -> dict:
+    """Batch 8: имя инструмента и обезличенная сводка аргументов для audit-лога."""
+    if method == "POST" and path == "/execute" and isinstance(payload, dict):
+        return {
+            "tool": str(payload.get("tool") or "unknown"),
+            "args_summary": mcp_audit.summarize_args(payload.get("args")),
+        }
+    if method == "GET" and path == "/health":
+        return {"tool": "scanner_health", "args_summary": ""}
+    if method == "GET" and path.startswith("/jobs/"):
+        return {"tool": "job_status", "args_summary": path[len("/jobs/") :].strip()}
+    return {"tool": f"{method} {path}", "args_summary": ""}
+
+
+def _audit_status(result: dict) -> str:
+    """Маппинг статуса ответа Scanner API в контракт audit-лога (ok/error/confirmation_required)."""
+    status = result.get("status")
+    if status == "error":
+        return "error"
+    if status == "confirmation_required":
+        return "confirmation_required"
+    return "ok"
+
+
+def _extract_job_id(result: dict):
+    """job_id из ответа (синхронная обёртка /execute или /jobs-контракт), если есть."""
+    candidate = result.get("job_id")
+    if isinstance(candidate, str):
+        return candidate
+    for container in (result.get("data"), result.get("job")):
+        if isinstance(container, dict) and isinstance(container.get("job_id"), str):
+            return container["job_id"]
+    return None
+
+
 def _request(
     method: str,
     path: str,
     payload: dict | None = None,
     timeout: float = API_TIMEOUT,
 ) -> dict:
-    url = API_URL.rstrip("/") + "/" + path.lstrip("/")
-    data = None
-    headers = {
-        "Accept": "application/json",
-    }
-
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers=headers,
-        method=method,
-    )
-
+    # Batch 8: единый audit-хук каждого вызова MCP-инструмента.
+    # Все MCP-тулзы диспетчеризуются через _request (execute_tool/call_scanner_api,
+    # scanner_health, job_status), поэтому один choke-point покрывает весь сервер.
+    audit_meta = _audit_describe(method, path, payload)
+    audit_status = "error"
+    audit_error_code: str | None = None
+    audit_job_id = None
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Scanner API returned HTTP {exc.code}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Scanner API connection failed: {exc}") from exc
-    except TimeoutError as exc:
-        raise RuntimeError("Scanner API request timed out") from exc
+        url = API_URL.rstrip("/") + "/" + path.lstrip("/")
+        data = None
+        headers = {
+            "Accept": "application/json",
+        }
 
-    try:
-        result = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Scanner API returned invalid JSON: {body}") from exc
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
 
-    if not isinstance(result, dict):
-        raise RuntimeError("Scanner API returned non-object JSON")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method=method,
+        )
 
-    return result
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Scanner API returned HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Scanner API connection failed: {exc}") from exc
+        except TimeoutError as exc:
+            raise RuntimeError("Scanner API request timed out") from exc
+
+        try:
+            result = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Scanner API returned invalid JSON: {body}") from exc
+
+        if not isinstance(result, dict):
+            raise RuntimeError("Scanner API returned non-object JSON")
+
+        audit_status = _audit_status(result)
+        audit_job_id = _extract_job_id(result)
+        return result
+    except Exception as exc:
+        audit_error_code = type(exc).__name__
+        raise
+    finally:
+        mcp_audit.audit_call(
+            {
+                "tool": audit_meta["tool"],
+                "args_summary": audit_meta["args_summary"],
+                "status": audit_status,
+                "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                "job_id": audit_job_id,
+                "error_code": audit_error_code,
+            }
+        )
 
 
 # ============================================================
@@ -461,20 +524,38 @@ def httpx(
 def browser_fetch(
     url: str,
     wait_selector: str = "",
+    screenshot: bool = False,
+    full_page: bool = False,
 ) -> str:
     """Fetch and inspect a webpage using a headless browser.
 
-    Extracts DOM, anti-bot challenge status, and tracking IDs: Yandex Metrika (ym,
-    yaCounter)
-    and Google Analytics (GA4, UA).
+    Default mode extracts DOM, anti-bot challenge status, and tracking IDs:
+    Yandex Metrika (ym, yaCounter) and Google Analytics (GA4, UA).
+    With screenshot=True the call captures a PNG via the same browserless/
+    Chromium (identical SSRF validation and IP pinning) and returns artifact
+    metadata only (screenshot_path/screenshot_sha256/screenshot_bytes/viewport)
+    — no base64 in the response. The PNG is stored under the shared osint-uploads
+    volume (/opt/data/uploads/screenshots/<YYYY-MM-DD>/...; Hermes sees the same
+    path) with size caps and automatic retention.
 
     Args:
         url: The web URL to inspect (e.g. 'https://example.com').
         wait_selector: Optional CSS selector to wait for before extracting DOM.
+        screenshot: If True, capture a PNG screenshot instead of DOM extraction.
+        full_page: If True (only meaningful with screenshot=True), capture the
+          full scrollable page instead of the viewport.
     """
     cmd_args = [url]
     if wait_selector:
         cmd_args.append(wait_selector)
+    elif screenshot:
+        # Позиционный wait_selector остаётся пустым, чтобы опции не съехали.
+        cmd_args.append("")
+    if screenshot:
+        options: dict = {"screenshot": True}
+        if full_page:
+            options["full_page"] = True
+        cmd_args.append(json.dumps(options))
     return execute_tool("browser_fetch", cmd_args, timeout=45.0)
 
 
@@ -1389,11 +1470,12 @@ def get_runbook(
 ) -> str:
     """Retrieve a declarative YAML audit runbook contract (or list all available runbooks if name is omitted).
 
-    Available runbooks: 'domain-baseline', 'delta-watch', 'ip-triage'.
+    Available runbooks: 'domain-baseline', 'delta-watch', 'ip-triage',
+    'quick-triage', 'perimeter', 'deep-dfir'.
 
     Args:
         name: Runbook identifier (e.g. 'domain-baseline', 'delta-watch',
-          'ip-triage'). Omit to list all.
+          'ip-triage', 'quick-triage', 'perimeter', 'deep-dfir'). Omit to list all.
     """
     cmd_args = [str(name).strip()] if name else []
     return execute_tool("get_runbook", cmd_args)

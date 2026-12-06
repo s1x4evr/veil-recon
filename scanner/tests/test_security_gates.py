@@ -24,6 +24,7 @@ import pytest
 import yaml
 
 from api.jobs import Job, JobManager
+from scanner_mcp import audit as mcp_audit
 from scanner_mcp import server as mcp_server
 from tools import (
     abuse_ch,
@@ -75,6 +76,7 @@ from tools import (
 )
 from wrappers import common as common_mod
 from wrappers import quotas as quotas_mod
+from wrappers import redaction as redaction_mod
 from wrappers.confirmation import ConfirmationManager
 from wrappers.executor import NO_SLOT_TOOLS, _enforce_max_output, execute_nested
 from wrappers.storage import (
@@ -2080,3 +2082,346 @@ def test_batch7_favicon_hash_normalizes_scheme_case(monkeypatch):
     assert normalized == "http://example.com/favicon.ico"
     assert pinned == "http://93.184.216.34/favicon.ico"
     assert host_header == "example.com"
+
+
+# ==============================================================================
+# 10. Batch 8 — screenshot-режим browser_fetch, intensity-runbooks, MCP audit
+# ==============================================================================
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_BYTES = _PNG_MAGIC + b"\x00" * 2048
+
+
+def _fake_browserless_resp(body: bytes, code: str = "200"):
+    class FakeResp:
+        headers = {"X-Response-Code": code}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return body[:size] if size and size > 0 else body
+
+    return FakeResp()
+
+
+def test_batch8_browser_fetch_screenshot_saves_png_with_metadata(tmp_path, monkeypatch):
+    """screenshot=True кладёт PNG в SCREENSHOT_DIR/<date>/<sha[:12]>_<host>.png и
+    возвращает только метаданные — SSRF-контроль (валидация + IP-пиннинг) не ослаблен."""
+    captured: dict = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _fake_browserless_resp(_PNG_BYTES)
+
+    monkeypatch.setattr(browser, "SCREENSHOT_DIR", tmp_path / "screenshots")
+
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        res = browser.execute(["https://example.com", None, {"screenshot": True, "full_page": True}])
+
+    assert res["status"] == "success", res.get("error")
+    assert res["mode"] == "screenshot"
+
+    # Тот же browserless-контракт: /screenshot endpoint, launch с IP-пиннингом цели.
+    assert "/screenshot" in captured["url"]
+    assert captured["body"]["fullPage"] is True
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(captured["url"]).query)
+    launch = json.loads(query["launch"][0])
+    args_blob = " ".join(launch.get("args", []))
+    assert "--host-resolver-rules=MAP example.com 93.184.216.34" in args_blob
+    assert launch.get("acceptInsecureCerts") is True
+
+    # Файл сохранён по контракту <SCREENSHOT_DIR>/<YYYY-MM-DD>/<sha256[:12]>_<host>.png
+    path = Path(res["screenshot_path"])
+    assert path.is_file()
+    assert path.parent.parent == tmp_path / "screenshots"
+    assert path.parent.name == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    digest = hashlib.sha256(_PNG_BYTES).hexdigest()
+    assert path.name == f"{digest[:12]}_example.com.png"
+    assert path.read_bytes() == _PNG_BYTES
+
+    # Метаданные артефакта в ответе; base64 в JSON намеренно отсутствует.
+    assert res["screenshot_sha256"] == digest
+    assert res["screenshot_bytes"] == len(_PNG_BYTES)
+    assert res["viewport"]["width"] == browser.SCREENSHOT_VIEWPORT_WIDTH
+    assert res["viewport"]["height"] == browser.SCREENSHOT_VIEWPORT_HEIGHT
+    assert not any("base64" in k for k in res)
+    assert len(json.dumps(res)) < 2000
+
+
+def test_batch8_browser_fetch_screenshot_rejects_oversized_and_non_png(tmp_path, monkeypatch):
+    """Лимит размера валит ответ до записи на диск; не-PNG (HTML ошибки) — тоже error."""
+    monkeypatch.setattr(browser, "SCREENSHOT_DIR", tmp_path / "screenshots")
+
+    # 1. Oversized PNG → read_limited_response поднимает ValueError до записи.
+    big = _PNG_MAGIC + b"\x00" * (browser.MAX_BROWSER_SCREENSHOT_BYTES + 1)
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: _fake_browserless_resp(big)),
+    ):
+        res = browser.execute(["https://example.com", None, {"screenshot": True}])
+    assert res["status"] == "error"
+    assert "exceeded maximum size" in res.get("error", "")
+    assert list((tmp_path / "screenshots").rglob("*.png")) == []
+
+    # 2. Не-PNG payload (например HTML-страница ошибки sidecar) → error, файл не пишется.
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch(
+            "urllib.request.urlopen", side_effect=lambda req, timeout=None: _fake_browserless_resp(b"<html>oops</html>")
+        ),
+    ):
+        res = browser.execute(["https://example.com", None, {"screenshot": True}])
+    assert res["status"] == "error"
+    assert "PNG" in res.get("error", "")
+    assert list((tmp_path / "screenshots").rglob("*.png")) == []
+
+
+def test_batch8_browser_fetch_screenshot_blocks_private_target():
+    """SSRF-гейт действует и в screenshot-режиме: приватная цель отклоняется до браузера."""
+    options_json = '{"screenshot": true}'
+    with pytest.raises(ValidationError):
+        browser.validate(["http://127.0.0.1:8080", "", options_json])
+    with pytest.raises(ValidationError):
+        browser.validate(["http://172.30.0.2", "", options_json])
+
+    # execute возвращает error-результат, а не бросает — браузер не вызывается вовсе.
+    res = browser.execute(["http://127.0.0.1:8080", None, {"screenshot": True}])
+    assert res["status"] == "error"
+    res = browser.execute(["http://172.30.0.2", None, {"screenshot": True}])
+    assert res["status"] == "error"
+
+
+def test_batch8_browser_fetch_options_validation():
+    """Третий аргумент — строгий JSON-объект булевых опций; лишние ключи отклоняются."""
+    parsed = browser.validate(["https://example.com", "", '{"screenshot": true, "full_page": false}'])
+    assert parsed[2] == {"screenshot": True, "full_page": False}
+
+    # Обратная совместимость: двух аргументов достаточно, опции пустые.
+    assert browser.validate(["https://example.com"])[2] == {}
+
+    with pytest.raises(ValidationError, match="Unknown browser_fetch options"):
+        browser.validate(["https://example.com", "", '{"screenshot": true, "cookies": "a=b"}'])
+
+    with pytest.raises(ValidationError, match="must be a boolean"):
+        browser.validate(["https://example.com", "", '{"screenshot": "yes"}'])
+
+    with pytest.raises(ValidationError):
+        browser.validate(["https://example.com", "", "not-json"])
+
+    with pytest.raises(ValidationError):
+        browser.validate(["https://example.com", "", "[1,2]"])
+
+
+def test_batch8_screenshot_retention_prunes_age_and_size(tmp_path, monkeypatch):
+    """Retention чистит возрастные PNG и вытесняет старые при превышении суммарного объёма."""
+    root = tmp_path / "shots"
+    old_day = root / "2000-01-01"
+    today = root / datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    old_day.mkdir(parents=True)
+    today.mkdir(parents=True)
+    old_png = old_day / "old.png"
+    fresh_png = today / "fresh.png"
+    old_png.write_bytes(_PNG_BYTES)
+    fresh_png.write_bytes(_PNG_BYTES)
+    stale_ts = time.time() - 30 * 86400
+    os.utime(old_png, (stale_ts, stale_ts))
+
+    monkeypatch.setattr(browser, "SCREENSHOT_DIR", root)
+    stats = browser._enforce_screenshot_retention()
+    assert stats["removed_by_age"] == 1
+    assert not old_png.exists()
+    assert fresh_png.exists()
+    assert not old_day.exists()  # пустой дневной каталог убран
+
+    # Лимит суммарного объёма: при потолке в 1 файл вытесняется самый старый.
+    monkeypatch.setattr(browser, "SCREENSHOT_MAX_TOTAL_BYTES", len(_PNG_BYTES))
+    (today / "newer.png").write_bytes(_PNG_BYTES)
+    newer_ts = time.time()
+    os.utime(today / "newer.png", (newer_ts, newer_ts))
+    stats = browser._enforce_screenshot_retention()
+    assert stats["removed_by_size"] == 1
+    assert not fresh_png.exists()
+    assert (today / "newer.png").exists()
+
+
+def test_batch8_intensity_runbooks_load_and_validate():
+    """get_runbook видит quick-triage/perimeter/deep-dfir и отдаёт валидную структуру."""
+
+    def _load(name: str) -> dict:
+        """validate+execute обёртка: два шага, без вложенных вызовов в аргументе."""
+        args = runbook.validate([name])
+        return runbook.execute([*args])  # список-дистрибуция: тот же аргумент, не bare identifier
+
+    listing = _load("")
+    names = {r["name"] for r in listing["runbooks"]}
+    assert {"quick-triage", "perimeter", "deep-dfir", "domain-baseline", "delta-watch", "ip-triage"} <= names
+
+    quick = _load("quick-triage")
+    assert quick["status"] == "success"
+    rb = quick["runbook"]
+    assert rb["name"] == "quick-triage" and rb["version"] and rb["description"]
+    assert rb["constraints"]["warp_only"] is True
+    assert rb["constraints"]["active_l3_probing"] == "forbidden"
+    assert rb["constraints"]["port_scans"] == "forbidden"
+    tool_ids = {s.get("tool") for s in rb["steps"]}
+    assert {"bulk_dns", "httpx", "browser_fetch"} <= tool_ids
+    assert "naabu" not in tool_ids and "nmap" not in tool_ids
+
+    perimeter = _load("perimeter")
+    assert perimeter["status"] == "success"
+    rb = perimeter["runbook"]
+    assert rb["name"] == "perimeter"
+    window = rb["phases"]["active_no_warp_window"]
+    assert window["gate"]["confirmation"] == "required"
+    assert window["gate"]["token_prefix"] == "CNF-"
+    window_tools = [s["tool"] for s in window["steps"]]
+    assert window_tools == ["naabu", "service_fingerprint", "nmap", "gateway_switch"]
+    assert window["steps"][-1]["tool"] == "gateway_switch"  # обязательный откат на WARP
+    post_tools = {s["tool"] for s in rb["phases"]["post_audit"]["steps"]}
+    assert {"testssl", "nuclei_audit"} <= post_tools
+    passive_tools = {s["tool"] for s in rb["phases"]["passive_warp_only"]["steps"]}
+    assert "wafw00f" in passive_tools
+
+    deep = _load("deep-dfir")
+    assert deep["status"] == "success"
+    rb = deep["runbook"]
+    assert rb["name"] == "deep-dfir"
+    osint_tools = {s["tool"] for s in rb["phases"]["passive_osint"]["steps"]}
+    assert {"web_search", "browser_fetch", "html_artifacts", "favicon_hash", "jarm"} <= osint_tools
+    shot = next(s for s in rb["phases"]["passive_osint"]["steps"] if s["tool"] == "browser_fetch")
+    assert shot["args"]["screenshot"] is True
+    assert rb["phases"]["active_l3_window"]["gate"]["token_prefix"] == "CNF-"
+    l3_tools = [s["tool"] for s in rb["phases"]["active_l3_window"]["steps"]]
+    assert l3_tools[-1] == "gateway_switch"  # MANDATORY rollback на базовый WARP-профиль
+    report_tools = {s.get("tool") for s in rb["phases"]["reporting"]["steps"]}
+    assert "asset_snapshot" in report_tools
+
+
+def test_batch8_mcp_browser_fetch_forwards_screenshot_options(monkeypatch):
+    """MCP-обёртка browser_fetch(...) сериализует опции третьим JSON-аргументом."""
+    captured: dict = {}
+
+    def fake_execute_tool(tool, args, timeout=None):
+        captured["tool"] = tool
+        captured["args"] = args
+        return json.dumps({"status": "success"})
+
+    monkeypatch.setattr(mcp_server, "execute_tool", fake_execute_tool)
+
+    mcp_server.browser_fetch("https://example.com", screenshot=True, full_page=True)
+    assert captured["tool"] == "browser_fetch"
+    assert captured["args"] == ["https://example.com", "", '{"screenshot": true, "full_page": true}']
+
+    # Дефолтный вызов не добавляет лишних аргументов — обратная совместимость.
+    mcp_server.browser_fetch("https://example.com")
+    assert captured["args"] == ["https://example.com"]
+
+    # screenshot без full_page — опция full_page не выдумывается.
+    mcp_server.browser_fetch("https://example.com", screenshot=True)
+    assert json.loads(captured["args"][2]) == {"screenshot": True}
+
+
+def test_batch8_audit_log_records_call_with_redaction(tmp_path, monkeypatch):
+    """Каждый вызов через _request попадает в append-only JSONL с полным контрактом полей,
+    а CNF-токены, Bearer, API-ключи и Cookie гарантированно редактируются."""
+    audit_path = tmp_path / "logs" / "mcp_audit.jsonl"
+    monkeypatch.setattr(mcp_audit, "AUDIT_LOG", audit_path)
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "vt-live-secret-0123456789")
+
+    secret_bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcHMifQ.c2lnbmF0dXJl"
+    cnf_token = "CNF-" + "0123456789abcdef" * 2
+    args = [
+        "example.com",
+        secret_bearer,
+        cnf_token,
+        "api_key=vt-live-secret-0123456789",
+        "Cookie: session=supersecretvalue",
+    ]
+
+    class FakeOk:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({"status": "success", "job_id": "job-42"}).encode("utf-8")
+
+    with patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: FakeOk()):
+        result = mcp_server._request("POST", "/execute", {"tool": "virustotal", "args": args})
+
+    assert result["status"] == "success"
+    assert audit_path.is_file()
+    lines = audit_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+
+    # Контракт полей записи.
+    assert record["tool"] == "virustotal"
+    assert record["status"] == "ok"
+    assert isinstance(record["duration_ms"], (int, float))
+    assert record["job_id"] == "job-42"
+    assert record["error_code"] is None
+    datetime.fromisoformat(record["ts_utc"])  # валидный ISO-8601
+
+    # Redaction: ни один секрет не уцелел в файле.
+    raw = audit_path.read_text(encoding="utf-8")
+    for secret in (cnf_token, secret_bearer.split(" ", 1)[1], "vt-live-secret-0123456789", "supersecretvalue"):
+        assert secret not in raw
+    assert redaction_mod.REDACTED in record["args_summary"]
+
+
+def test_batch8_redaction_helper_masks_all_secret_classes(monkeypatch):
+    """Единый helper закрывает CNF, Bearer/Basic, Cookie, key=value и точные env-ключи."""
+    monkeypatch.setenv("SHODAN_API_KEY", "shodan-live-key-abcdef")
+    monkeypatch.setenv("ABUSEIPDB_API_KEY", "abuse-live-key-abcdef")
+
+    token = "CNF-" + "abcdef0123456789" * 2
+    text = (
+        f"Authorization: Bearer abc123TOKENVALUE.eyJ  {token}  "
+        "Set-Cookie: session=abcd1234secret; "
+        'api_key = "shodan-live-key-abcdef" password: hunter2supersecret '
+        "x-api-key=ABUSEIPDBKEY123 cookie=xyz987654321"
+    )
+    out = redaction_mod.redact_text(text)
+
+    for leaked in (
+        token,
+        "abc123TOKENVALUE.eyJ",
+        "abcd1234secret",
+        "shodan-live-key-abcdef",
+        "hunter2supersecret",
+        "ABUSEIPDBKEY123",
+        "xyz987654321",
+    ):
+        assert leaked not in out, f"secret leaked: {leaked}"
+    assert out.count(redaction_mod.REDACTED) >= 6
+
+    # dict/list-режим и идемпотентность.
+    obj = redaction_mod.redact_obj({"headers": {"Cookie": "session=abcdef123456"}, "url": f"https://x/{token}"})
+    assert redaction_mod.REDACTED in obj["headers"]["Cookie"]
+    assert token not in obj["url"]
+    assert redaction_mod.redact_text(out) == out
+
+
+def test_batch8_audit_write_failure_never_raises(tmp_path, monkeypatch, capsys):
+    """Сбой записи в audit-лог не роняет инструмент — только warning в stderr."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(mcp_audit, "AUDIT_LOG", blocker / "mcp_audit.jsonl")
+
+    mcp_audit.audit_call({"tool": "browser_fetch", "args_summary": "", "status": "ok", "duration_ms": 1.0})
+
+    captured = capsys.readouterr()
+    assert "WARN" in captured.err
+    assert "audit" in captured.err.lower()
