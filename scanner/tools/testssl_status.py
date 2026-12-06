@@ -9,6 +9,7 @@ import re
 import time
 
 from tools.naabu_status import _worker_alive
+from tools.testssl import degraded_block
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
 from wrappers.validation import ValidationError
@@ -53,7 +54,7 @@ def execute(args: list, timeout: int = 10) -> dict:
     status = job.get("status", "running")
 
     if status in ["finished", "error"]:
-        return {
+        result = {
             "status": status,
             "job_id": job_id,
             "target": job.get("target"),
@@ -62,6 +63,9 @@ def execute(args: list, timeout: int = 10) -> dict:
             "elapsed_seconds": job.get("elapsed_seconds"),
             "error": job.get("error"),
         }
+        # Batch 10 (TS-02): degraded-флаги на верхнем уровне результата.
+        result.update(degraded_block(result["findings"]))
+        return result
 
     worker_pid = job.get("worker_pid")
     if worker_pid is None and status in ("queued", "starting", "running"):

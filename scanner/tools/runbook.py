@@ -23,18 +23,31 @@ def _list_available() -> list[dict[str, str]]:
         try:
             with path.open("r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
-            items.append({
-                "name": path.stem,
-                "version": str(data.get("version", "1.0")),
-                "description": str(data.get("description", "")).strip(),
-            })
+            items.append(
+                {
+                    "name": path.stem,
+                    "version": str(data.get("version", "1.0")),
+                    "description": str(data.get("description", "")).strip(),
+                }
+            )
         except Exception:
-            items.append({
-                "name": path.stem,
-                "version": "unknown",
-                "description": "Failed to parse metadata",
-            })
+            items.append(
+                {
+                    "name": path.stem,
+                    "version": "unknown",
+                    "description": "Failed to parse metadata",
+                }
+            )
     return items
+
+
+def list_runbooks() -> list[dict[str, str]]:
+    """Публичный реестр ранбуков: имя/версия/описание из configs/runbooks/*.yaml.
+
+    Единый источник для list-ответа ``get_runbook`` и динамического описания
+    MCP-инструмента (scanner_mcp/server.py) — никакого захардкоженного списка.
+    """
+    return _list_available()
 
 
 def validate(args: list) -> list:
@@ -49,9 +62,7 @@ def validate(args: list) -> list:
         name = name[:-5]
 
     if not RUNBOOK_NAME_RE.fullmatch(name):
-        raise ValidationError(
-            f"Invalid runbook name '{name}'. Allowed characters: a-z, 0-9, '-', '_'."
-        )
+        raise ValidationError(f"Invalid runbook name '{name}'. Allowed characters: a-z, 0-9, '-', '_'.")
 
     return [name]
 

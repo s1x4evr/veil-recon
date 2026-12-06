@@ -9,6 +9,7 @@ import os
 import re
 import time
 
+from tools.nmap import syn_proxy_degraded
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
 from wrappers.validation import ValidationError
@@ -76,7 +77,7 @@ def execute(args: list, timeout: int = 10) -> dict:
         if elapsed is None and job.get("end_time") and job.get("start_time"):
             elapsed = round(job["end_time"] - job["start_time"], 2)
 
-        return {
+        result = {
             "status": status,
             "job_id": job_id,
             "profile": profile,
@@ -87,6 +88,9 @@ def execute(args: list, timeout: int = 10) -> dict:
             "elapsed_seconds": elapsed,
             "error": job.get("error"),
         }
+        # Batch 10 (NM-02): эвристика SYN-прокси / ложных open на итоговом ответе.
+        result.update(syn_proxy_degraded(result["results"]))
+        return result
 
     worker_pid = job.get("worker_pid")
     if worker_pid is None and status in ("queued", "starting", "running"):

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from storage.graph_ingest import ingest_tool_result
 from tools.nmap import ConfirmationRequired, pre_validated_execute
 from tools.registry import get_tool
 from .common import (
@@ -49,6 +50,25 @@ NO_SLOT_TOOLS = {
 
 EXPECTED_VPN_GATEWAY = os.getenv("VPN_GATEWAY", "172.30.0.2").strip()
 
+# Batch 10: результаты этих инструментов автоматически уезжают в SQLite-граф
+# фактов (storage/graph_ingest.py, best-effort; выключается через
+# SCANNER_GRAPH_AUTO_INGEST=0). Для async `naabu` execute() отдаёт только
+# job_id без портов — фактический ингест делает tools/naabu_status.py.
+GRAPH_AUTO_INGEST_TOOLS = {"dnsx", "naabu", "httpx"}
+
+
+def _maybe_graph_ingest(tool: str, result: Any) -> Any:
+    """Best-effort авто-ингест: сбой графа никогда не ломает ответ инструмента."""
+    if tool not in GRAPH_AUTO_INGEST_TOOLS or not isinstance(result, dict):
+        return result
+    try:
+        summary = ingest_tool_result(tool, result)
+        if summary:
+            result["graph_ingested"] = summary
+    except Exception:
+        pass
+    return result
+
 
 def sanitize_args(tool: str, args):
     """Mask sensitive credentials before persisting or logging arguments."""
@@ -82,18 +102,14 @@ def _assert_vpn_route() -> None:
 
     route_file = Path("/proc/net/route")
     if not route_file.is_file():
-        raise RuntimeError(
-            "VPN routing guard: /proc/net/route is unavailable; refusing outbound execution."
-        )
+        raise RuntimeError("VPN routing guard: /proc/net/route is unavailable; refusing outbound execution.")
 
     try:
         gw_addr = ipaddress.IPv4Address(EXPECTED_VPN_GATEWAY)
         parts = gw_addr.packed
         expected_hex = f"{parts[3]:02X}{parts[2]:02X}{parts[1]:02X}{parts[0]:02X}"
     except Exception as exc:
-        raise RuntimeError(
-            f"VPN routing guard: invalid VPN_GATEWAY configuration '{EXPECTED_VPN_GATEWAY}'."
-        ) from exc
+        raise RuntimeError(f"VPN routing guard: invalid VPN_GATEWAY configuration '{EXPECTED_VPN_GATEWAY}'.") from exc
 
     lines = route_file.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
     for line in lines:
@@ -105,9 +121,7 @@ def _assert_vpn_route() -> None:
                 f"VPN routing guard: default gateway is not {EXPECTED_VPN_GATEWAY}. Refusing outbound tool execution."
             )
 
-    raise RuntimeError(
-        f"VPN routing guard: no default route via {EXPECTED_VPN_GATEWAY} found."
-    )
+    raise RuntimeError(f"VPN routing guard: no default route via {EXPECTED_VPN_GATEWAY} found.")
 
 
 def _enforce_max_output(result: Any, max_output: int) -> Any:
@@ -165,33 +179,39 @@ def execute_nested(
         if effective_timeout <= 0:
             effective_timeout = min(10, policy_timeout)
 
-        audit({
-            "event": "nested_tool_start",
-            "parent": parent_tool,
-            "tool": tool,
-            "args": sanitize_args(tool, validated_args),
-            "timeout": effective_timeout,
-        })
+        audit(
+            {
+                "event": "nested_tool_start",
+                "parent": parent_tool,
+                "tool": tool,
+                "args": sanitize_args(tool, validated_args),
+                "timeout": effective_timeout,
+            }
+        )
 
         # Не-SQL диспетчеризация: definition — ToolDefinition из allowlist-реестра
         # TOOL_MODULES (get_tool отклоняет неизвестные имена инструментов).
         result = definition.execute(args=_as_run_args(validated_args), timeout=effective_timeout)
         result = _enforce_max_output(result, max_output)
 
-        audit({
-            "event": "nested_tool_finish",
-            "parent": parent_tool,
-            "tool": tool,
-            "status": result.get("status") if isinstance(result, dict) else "unknown",
-        })
+        audit(
+            {
+                "event": "nested_tool_finish",
+                "parent": parent_tool,
+                "tool": tool,
+                "status": result.get("status") if isinstance(result, dict) else "unknown",
+            }
+        )
         return result if isinstance(result, dict) else {"status": "success", "value": result}
     except Exception as exc:
-        audit({
-            "event": "nested_tool_error",
-            "parent": parent_tool,
-            "tool": tool,
-            "error": str(exc),
-        })
+        audit(
+            {
+                "event": "nested_tool_error",
+                "parent": parent_tool,
+                "tool": tool,
+                "error": str(exc),
+            }
+        )
         return {"status": "error", "error": str(exc)}
 
 
@@ -240,19 +260,17 @@ def execute(
             raise ValueError("Effective timeout must be greater than zero")
 
         # 6. Global execution limit
-        slot_context = (
-            nullcontext()
-            if tool in NO_SLOT_TOOLS
-            else execution_slot(ttl=float(effective_timeout) + 15.0)
-        )
+        slot_context = nullcontext() if tool in NO_SLOT_TOOLS else execution_slot(ttl=float(effective_timeout) + 15.0)
 
         with slot_context:
-            audit({
-                "event": "tool_start",
-                "tool": tool,
-                "args": sanitize_args(tool, validated_args),
-                "timeout": effective_timeout,
-            })
+            audit(
+                {
+                    "event": "tool_start",
+                    "tool": tool,
+                    "args": sanitize_args(tool, validated_args),
+                    "timeout": effective_timeout,
+                }
+            )
 
             if pre_validated and tool == "nmap":
                 result = pre_validated_execute(
@@ -268,22 +286,27 @@ def execute(
                 )
 
             result = _enforce_max_output(result, max_output)
+            result = _maybe_graph_ingest(tool, result)
 
-            audit({
-                "event": "tool_finish",
-                "tool": tool,
-                "returncode": result.get("returncode") if isinstance(result, dict) else None,
-            })
+            audit(
+                {
+                    "event": "tool_finish",
+                    "tool": tool,
+                    "returncode": result.get("returncode") if isinstance(result, dict) else None,
+                }
+            )
 
             return success(result)
 
     except ConfirmationRequired as exc:
-        audit({
-            "event": "tool_confirmation_required",
-            "tool": tool,
-            "token": getattr(exc, "token", None),
-            "message": str(exc),
-        })
+        audit(
+            {
+                "event": "tool_confirmation_required",
+                "tool": tool,
+                "token": getattr(exc, "token", None),
+                "message": str(exc),
+            }
+        )
         return {
             "status": "confirmation_required",
             "token": getattr(exc, "token", None),
@@ -292,9 +315,11 @@ def execute(
         }
 
     except Exception as exc:
-        audit({
-            "event": "tool_error",
-            "tool": tool,
-            "error": str(exc),
-        })
+        audit(
+            {
+                "event": "tool_error",
+                "tool": tool,
+                "error": str(exc),
+            }
+        )
         return failure(str(exc))

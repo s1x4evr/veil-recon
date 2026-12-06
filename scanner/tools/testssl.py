@@ -128,6 +128,91 @@ except Exception as exc:
 """
 
 
+# ============================================================
+# Batch 10 (TS-02): degraded-эвристика по разобранному testssl-отчёту
+# ============================================================
+
+# Конкретные маркеры деградации в тексте findings testssl.sh.
+_SCAN_PROBLEM_MARKERS = (
+    "no server certificate could be retrieved",
+    "sockets didn't work",
+    "sockets didn't work.",
+)
+
+_TLS_FALLBACK_MARKERS = (
+    "not supported",
+    "couldn't",
+    "failed",
+    "error",
+    "fallback",
+    "falling back",
+)
+
+
+def _finding_items(findings) -> list:
+    if isinstance(findings, dict):
+        return [findings]
+    if isinstance(findings, list):
+        return [item for item in findings if isinstance(item, dict)]
+    return []
+
+
+def detect_degraded_findings(findings) -> list[str]:
+    """Возвращает список причин деградации testssl-прогона (пустой — чистый прогон).
+
+    Эвристики (Batch 10, TS-02):
+    * ``cert_numbers == 0`` — сервер не отдал ни одного сертификата;
+    * ``scanProblem`` (или текст ``No server certificate could be retrieved`` /
+      ``Sockets didn't work``) — сам тестssl столкунулся с проблемой соединения;
+    * падение ``TLS1_3`` при остальном успешном соединении — деградация стека.
+    """
+    reasons: list[str] = []
+    cert_numbers_seen = False
+    cert_numbers_value: int | None = None
+
+    for item in _finding_items(findings):
+        finding_id = str(item.get("id") or item.get("test_id") or "").strip()
+        finding_text = str(item.get("finding") or item.get("description") or "").strip()
+        low_id = finding_id.lower()
+        low_text = finding_text.lower()
+
+        if low_id == "cert_numbers":
+            cert_numbers_seen = True
+            raw_value = item.get("value", item.get("finding"))
+            try:
+                cert_numbers_value = int(str(raw_value).strip())
+            except (TypeError, ValueError):
+                cert_numbers_value = None
+
+        if low_id.startswith("scanproblem") or any(marker in low_text for marker in _SCAN_PROBLEM_MARKERS):
+            reason = f"scanProblem: {finding_text[:120]}" if finding_text else "scanProblem"
+            if reason not in reasons:
+                reasons.append(reason)
+
+        if "tls1_3" in low_id.replace(" ", "").replace("-", "_") and any(
+            marker in low_text for marker in _TLS_FALLBACK_MARKERS
+        ):
+            reason = f"tls1_3_degraded: {finding_text[:120]}" if finding_text else "tls1_3_degraded"
+            if reason not in reasons:
+                reasons.append(reason)
+
+    if cert_numbers_seen and cert_numbers_value == 0 and "cert_numbers_zero" not in reasons:
+        reasons.append("cert_numbers_zero")
+
+    # Дедупликация с сохранением порядка.
+    deduped: list[str] = []
+    for reason in reasons:
+        if reason not in deduped:
+            deduped.append(reason)
+    return deduped
+
+
+def degraded_block(findings) -> dict:
+    """Готовый degraded-блок для верхнего уровня результата: {degraded, degraded_reasons}."""
+    reasons = detect_degraded_findings(findings)
+    return {"degraded": bool(reasons), "degraded_reasons": reasons}
+
+
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) not in {1, 2}:
         raise ValidationError("Usage: testssl <target_host_or_domain> [port]")

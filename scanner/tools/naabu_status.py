@@ -9,6 +9,7 @@ import os
 import re
 import time
 
+from storage.graph_ingest import ingest_tool_result
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
 from wrappers.validation import ValidationError
@@ -162,6 +163,23 @@ def execute(args: list, timeout: int = 10) -> dict:
                 "High open-port count (>50): likely Cloudflare WARP early SYN-ACK or SYN reflector; "
                 "re-verify on a no_WARP gateway profile (resolve via gateway_profiles)."
             )
+
+        # Batch 10: авто-ингест открытых портов в граф фактов (best-effort).
+        # Дедупликация: маркер graph_ingested в job-файле, чтобы повторные
+        # опросы finished-задачи не пересоздавали рёбра (seen_count не растёт).
+        if status == "finished" and ports and not job.get("graph_ingested"):
+            summary = ingest_tool_result(
+                "naabu",
+                {"status": "success", "target": target, "open_ports": ports},
+            )
+            if summary:
+                result["graph_ingested"] = summary
+                job["graph_ingested"] = summary
+                try:
+                    atomic_write_json(job_file, job)
+                except OSError:
+                    pass
+
         return result
 
     worker_pid = job.get("worker_pid")

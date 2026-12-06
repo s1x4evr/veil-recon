@@ -101,7 +101,7 @@ PROFILES = {
     "ftp": Profile(name="ftp", requires_ports=True, requires_confirmation=False),
 }
 
-WORKER_TEMPLATE = r'''#!/usr/bin/env python3
+WORKER_TEMPLATE = r"""#!/usr/bin/env python3
 import json
 import os
 import subprocess
@@ -199,7 +199,7 @@ try:
 except Exception as exc:
     update_status("error", results=all_results, err=str(exc))
     sys.exit(1)
-'''
+"""
 
 
 def _parse_ports(value: str) -> list[int]:
@@ -277,9 +277,7 @@ def validate(args: list) -> list:
 
     profile_name = clean_args[0]
     if profile_name not in PROFILE_NAMES:
-        raise ValidationError(
-            f"Unknown nmap profile. Allowed: {', '.join(sorted(PROFILE_NAMES))}"
-        )
+        raise ValidationError(f"Unknown nmap profile. Allowed: {', '.join(sorted(PROFILE_NAMES))}")
 
     if len(clean_args) < 2:
         raise ValidationError("nmap target is required")
@@ -293,9 +291,7 @@ def validate(args: list) -> list:
 
     if profile_name == "ids-audit":
         if len(clean_args) != 4:
-            raise ValidationError(
-                "Usage: nmap ids-audit <target> <ports> <connect|syn|fin|null|xmas|all>"
-            )
+            raise ValidationError("Usage: nmap ids-audit <target> <ports> <connect|syn|fin|null|xmas|all>")
         ports = _parse_ports(clean_args[2])
         ports_arg = ",".join(map(str, ports))
         mode_arg = clean_args[3]
@@ -349,7 +345,26 @@ def validate(args: list) -> list:
 def _build_command(nmap_bin: str, profile: str, target: str, ports: str | None) -> list[str]:
     base = [nmap_bin, *BASE_NMAP_FLAGS]
     if profile == "quick":
-        return [*base, "-sT", "-Pn", "--top-ports", "1000", target]
+        # NM-02 (Batch 10): WARP-safe quick — TCP Connect (-sT) без raw-сокетов,
+        # только top-100 портов и жёсткий rate-limit, чтобы не долбить общий
+        # egress туннеля. Явные порты в профилях -sT/-sV (services/default/safe/
+        # http/mail/ftp/vuln/vulners) — точечные L7-вызовы: connect-скан через
+        # WARP работает без CAP_NET_RAW/euid==0, ничего extra не требуется.
+        return [
+            *base,
+            "-sT",
+            "-Pn",
+            "-n",
+            "--top-ports",
+            "100",
+            "-T2",
+            "--max-rate",
+            "40",
+            "--max-retries",
+            "2",
+            "--open",
+            target,
+        ]
     if profile == "services":
         return [*base, "-sT", "-sV", "--version-intensity", "5", "-Pn", "-p", str(ports), target]
     if profile == "default":
@@ -358,15 +373,31 @@ def _build_command(nmap_bin: str, profile: str, target: str, ports: str | None) 
         return [*base, "-sT", "-sV", "--script", "safe", "-Pn", "--host-timeout", "180s", "-p", str(ports), target]
     if profile == "http":
         return [
-            *base, "-sT", "-sV",
-            "--script", "http-title,http-headers,http-methods,ssl-cert",
-            "-Pn", "--host-timeout", "180s", "-p", str(ports), target,
+            *base,
+            "-sT",
+            "-sV",
+            "--script",
+            "http-title,http-headers,http-methods,ssl-cert",
+            "-Pn",
+            "--host-timeout",
+            "180s",
+            "-p",
+            str(ports),
+            target,
         ]
     if profile == "mail":
         return [
-            *base, "-sT", "-sV",
-            "--script", "smtp-commands,smtp-ntlm-info,ssl-cert",
-            "-Pn", "--host-timeout", "180s", "-p", str(ports), target,
+            *base,
+            "-sT",
+            "-sV",
+            "--script",
+            "smtp-commands,smtp-ntlm-info,ssl-cert",
+            "-Pn",
+            "--host-timeout",
+            "180s",
+            "-p",
+            str(ports),
+            target,
         ]
     if profile == "os":
         return [*base, "-O", "-Pn", target]
@@ -378,9 +409,17 @@ def _build_command(nmap_bin: str, profile: str, target: str, ports: str | None) 
         return [*base, "-sT", "-sV", "--script", "vulners", "-Pn", "--host-timeout", "300s", "-p", str(ports), target]
     if profile == "ftp":
         return [
-            *base, "-sT", "-sV",
-            "--script", "ftp-anon,ftp-bounce,ftp-syst",
-            "-Pn", "--host-timeout", "120s", "-p", str(ports), target,
+            *base,
+            "-sT",
+            "-sV",
+            "--script",
+            "ftp-anon,ftp-bounce,ftp-syst",
+            "-Pn",
+            "--host-timeout",
+            "120s",
+            "-p",
+            str(ports),
+            target,
         ]
     if profile == "full-ports":
         return [*base, "-sT", "-p-", "-Pn", "--min-rate", "1000", "--max-retries", "2", target]
@@ -408,6 +447,66 @@ def _build_ids_command(nmap_bin: str, mode: str, target: str, ports: str) -> lis
         ports,
         target,
     ]
+
+
+# ============================================================
+# Batch 10 (NM-02): парсер результатов + эвристика SYN-прокси
+# ============================================================
+
+# Строка normal-вывода nmap: "443/tcp   open  https" / "80/tcp  open|filtered http".
+_NMAP_OPEN_LINE_RE = re.compile(r"^\s*(\d{1,5})/(tcp|udp)\s+(open|open\|filtered)\s+(\S+)")
+
+SYN_PROXY_WARNING = (
+    "High open/tcpwrapped port count suggests upstream SYN-proxy or firewall; "
+    "verify with naabu connect-scan or targeted -sT -sV."
+)
+
+# Пороги эвристики: >100 открытых портов на хосте ЛИБО >=10 открытых портов,
+# из которых >80% — tcpwrapped (ложные open от SYN-proxy/firewall).
+SYN_PROXY_MAX_OPEN_PORTS = 100
+SYN_PROXY_MIN_OPEN_PORTS = 10
+SYN_PROXY_TCPWRAPPED_RATIO = 0.8
+
+
+def parse_open_ports(results: list) -> tuple[int, int]:
+    """Считает (open_ports, tcpwrapped_ports) по normal-выводу nmap из results."""
+    open_count = 0
+    tcpwrapped_count = 0
+    if not isinstance(results, list):
+        return 0, 0
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        stdout = item.get("stdout")
+        if not isinstance(stdout, str):
+            continue
+        for line in stdout.splitlines():
+            match = _NMAP_OPEN_LINE_RE.match(line)
+            if not match:
+                continue
+            open_count += 1
+            if match.group(4).startswith("tcpwrapped"):
+                tcpwrapped_count += 1
+    return open_count, tcpwrapped_count
+
+
+def syn_proxy_degraded(results: list) -> dict:
+    """Эвристика SYN-прокси / ложных open (Batch 10, NM-02).
+
+    Возвращает пустой dict для чистого прогона; иначе
+    ``{degraded, degraded_reason, warning}`` для добавления в итоговый ответ.
+    """
+    open_count, tcpwrapped_count = parse_open_ports(results)
+    degraded = open_count > SYN_PROXY_MAX_OPEN_PORTS or (
+        open_count >= SYN_PROXY_MIN_OPEN_PORTS and tcpwrapped_count > open_count * SYN_PROXY_TCPWRAPPED_RATIO
+    )
+    if not degraded:
+        return {}
+    return {
+        "degraded": True,
+        "degraded_reason": "possible_syn_proxy_false_positives",
+        "warning": SYN_PROXY_WARNING,
+    }
 
 
 def pre_validated_execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
@@ -454,20 +553,26 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     if profile == "ids-audit":
         if mode == "all":
             for audit_mode in IDS_AUDIT_MODES:
-                commands.append({
-                    "label": audit_mode,
-                    "cmd": _build_ids_command(nmap_bin, audit_mode, target, str(ports)),
-                })
+                commands.append(
+                    {
+                        "label": audit_mode,
+                        "cmd": _build_ids_command(nmap_bin, audit_mode, target, str(ports)),
+                    }
+                )
         else:
-            commands.append({
-                "label": str(mode),
-                "cmd": _build_ids_command(nmap_bin, str(mode), target, str(ports)),
-            })
+            commands.append(
+                {
+                    "label": str(mode),
+                    "cmd": _build_ids_command(nmap_bin, str(mode), target, str(ports)),
+                }
+            )
     else:
-        commands.append({
-            "label": profile,
-            "cmd": _build_command(nmap_bin, profile, target, ports),
-        })
+        commands.append(
+            {
+                "label": profile,
+                "cmd": _build_command(nmap_bin, profile, target, ports),
+            }
+        )
 
     job_id = str(uuid.uuid4())
     try:

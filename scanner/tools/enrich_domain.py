@@ -58,12 +58,7 @@ def validate(args: list) -> list:
         raise ValidationError("Usage: enrich_domain <domain_name>")
 
     raw_domain = str(args[0]).strip().lower()
-    raw_domain = (
-        raw_domain.replace("https://", "")
-        .replace("http://", "")
-        .split("/")[0]
-        .split(":")[0]
-    )
+    raw_domain = raw_domain.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
     domain = validate_dns_name(raw_domain)
     return [domain]
 
@@ -122,15 +117,20 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             ok_count += 1
         else:
             err = str(r.get("error", "unavailable"))
-            sources_summary[src] = (
-                "timeout" if "timeout" in err.lower() else f"failed: {err[:30]}"
-            )
+            sources_summary[src] = "timeout" if "timeout" in err.lower() else f"failed: {err[:30]}"
+
+    # Batch 10 (ED-02): явный degraded-флаг — агент не должен принимать пустой
+    # registration за «данных нет», если источник упал (404/таймаут/ошибка).
+    degraded_reasons = [f"{src}: {state}" for src, state in sources_summary.items() if state != "ok"]
+    degraded = bool(degraded_reasons)
 
     if ok_count == 0:
         return {
             "status": "error",
             "domain": domain,
             "sources_status": sources_summary,
+            "degraded": True,
+            "degraded_reasons": degraded_reasons,
             "error": "All domain intelligence sources failed or timed out",
         }
 
@@ -209,6 +209,10 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
     overall_status = "success" if ok_count == 5 else "partial"
 
+    if overall_status != "success" and not degraded:
+        degraded = True
+        degraded_reasons.append("status: partial")
+
     return {
         "status": overall_status,
         "domain": domain,
@@ -216,6 +220,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "public_ips": public_ips,
         "is_behind_cdn": is_behind_cdn,
         "sources_status": sources_summary,
+        "degraded": degraded,
+        "degraded_reasons": degraded_reasons,
         "registration": reg_details,
         "subdomain_summary": {
             "total_count": len(all_hosts),

@@ -2968,3 +2968,405 @@ def test_batch92_graph_query_case_insensitive_value(fact_graph_db):
     opts = json.loads(captured["args"][0])
     assert opts["kind"] == "asn"
     assert opts["value"] == "as202051"
+
+
+# ==============================================================================
+# Batch 10: WARP-safe nmap quick + SYN-прокси эвристика, degraded-флаги
+#           (testssl/enrich_domain), авто-ингест dnsx/naabu/httpx в граф,
+#           динамический реестр ранбуков
+# ==============================================================================
+
+
+def _nmap_open_stdout(open_ports: list[int], tcpwrapped: int = 0) -> str:
+    """Синтетический normal-вывод nmap: первые `tcpwrapped` портов — tcpwrapped."""
+    lines = []
+    for idx, port in enumerate(open_ports):
+        service = "tcpwrapped" if idx < tcpwrapped else "https"
+        lines.append(f"{port}/tcp  open  {service}")
+    return "\n".join(lines)
+
+
+def test_batch10_nmap_quick_profile_is_warp_safe_connect_scan():
+    """NM-02: quick — TCP Connect (-sT) top-100 с rate-limit, без raw-сокетов."""
+    cmd = nmap._build_command("/usr/bin/nmap", "quick", "1.2.3.4", None)
+    assert "-sT" in cmd and "-sS" not in cmd
+    assert "-Pn" in cmd and "-n" in cmd and "--open" in cmd and "-T2" in cmd
+    assert cmd[cmd.index("--top-ports") + 1] == "100"
+    assert cmd[cmd.index("--max-rate") + 1] == "40"
+    assert cmd[cmd.index("--max-retries") + 1] == "2"
+    assert cmd[-1] == "1.2.3.4"
+
+    # Точечные L7-вызовы с явными портами остаются connect-сканом (без raw).
+    for profile in ("services", "default", "safe", "http", "mail", "vuln", "vulners", "ftp"):
+        targeted = nmap._build_command("/usr/bin/nmap", profile, "1.2.3.4", "80,443")
+        assert "-sT" in targeted, profile
+        assert "-sS" not in targeted, profile
+
+
+def test_batch10_nmap_syn_proxy_heuristic_many_open_ports():
+    ports = list(range(1, 102))  # 101 открытых — больше порога 100
+    degraded = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports)}])
+    assert degraded["degraded"] is True
+    assert degraded["degraded_reason"] == "possible_syn_proxy_false_positives"
+    assert "SYN-proxy" in degraded["warning"]
+
+
+def test_batch10_nmap_syn_proxy_heuristic_tcpwrapped_majority():
+    ports = list(range(1, 11))  # 10 открытых
+    # >80% tcpwrapped → деградация.
+    degraded = nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports, tcpwrapped=9)}])
+    assert degraded["degraded_reason"] == "possible_syn_proxy_false_positives"
+    # Ровно 80% — ещё не >80% → чисто.
+    assert nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout(ports, tcpwrapped=8)}]) == {}
+    # Меньше 10 портов при любом tcpwrapped → чисто.
+    assert nmap.syn_proxy_degraded([{"stdout": _nmap_open_stdout([22, 80], tcpwrapped=2)}]) == {}
+
+
+def test_batch10_nmap_status_flags_syn_proxy_on_finished_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(nmap_status, "JOBS_DIR", str(tmp_path))
+    job_id = "44444444-4444-4444-4444-444444444444"
+    stdout = _nmap_open_stdout(list(range(1, 102)))
+    (tmp_path / f"{job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "tool": "nmap",
+                "profile": "quick",
+                "target": "1.2.3.4",
+                "status": "finished",
+                "results": [{"mode": "quick", "returncode": 0, "stdout": stdout, "stderr": ""}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = nmap_status.execute([job_id])
+    assert res["status"] == "finished"
+    assert res["degraded"] is True
+    assert res["degraded_reason"] == "possible_syn_proxy_false_positives"
+    assert "naabu connect-scan" in res["warning"]
+
+
+# --- 2. degraded-флаги: testssl / enrich_domain ------------------------------
+
+
+def test_batch10_testssl_degraded_on_cert_numbers_zero():
+    findings = [
+        {"id": "cert_numbers", "finding": "0", "severity": "INFO"},
+        {"id": "cert_subject", "finding": "(unknown)", "severity": "INFO"},
+    ]
+    block = testssl.degraded_block(findings)
+    assert block["degraded"] is True
+    assert "cert_numbers_zero" in block["degraded_reasons"]
+
+
+def test_batch10_testssl_degraded_on_scan_problem():
+    findings = [
+        {"id": "scanProblem", "finding": "No server certificate could be retrieved", "severity": "ERROR"},
+    ]
+    block = testssl.degraded_block(findings)
+    assert block["degraded"] is True
+    assert any("scanProblem" in reason for reason in block["degraded_reasons"])
+
+    sockets = [{"id": "socket", "finding": "Sockets didn't work", "severity": "ERROR"}]
+    assert testssl.degraded_block(sockets)["degraded"] is True
+
+
+def test_batch10_testssl_tls13_failure_marks_degraded_but_clean_run_does_not():
+    degraded = [{"id": "TLS1_3", "finding": "TLS 1.3 not supported; handshake failed", "severity": "WARNING"}]
+    assert testssl.degraded_block(degraded)["degraded"] is True
+
+    clean = [
+        {"id": "cert_numbers", "finding": "1", "severity": "INFO"},
+        {"id": "TLS1_3", "finding": "TLS 1.3 offered", "severity": "INFO"},
+    ]
+    block = testssl.degraded_block(clean)
+    assert block == {"degraded": False, "degraded_reasons": []}
+
+
+def test_batch10_testssl_status_marks_degraded_and_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(testssl_status, "JOBS_DIR", str(tmp_path))
+
+    degraded_job = "55555555-5555-5555-5555-555555555555"
+    (tmp_path / f"{degraded_job}.json").write_text(
+        json.dumps(
+            {
+                "job_id": degraded_job,
+                "tool": "testssl",
+                "target": "example.com",
+                "status": "finished",
+                "findings": [
+                    {"id": "cert_numbers", "finding": "0"},
+                    {"id": "scanProblem", "finding": "Sockets didn't work"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = testssl_status.execute([degraded_job])
+    assert res["degraded"] is True
+    assert "cert_numbers_zero" in res["degraded_reasons"]
+
+    clean_job = "66666666-6666-6666-6666-666666666666"
+    (tmp_path / f"{clean_job}.json").write_text(
+        json.dumps(
+            {
+                "job_id": clean_job,
+                "tool": "testssl",
+                "target": "example.com",
+                "status": "finished",
+                "findings": [{"id": "cert_numbers", "finding": "2"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    clean = testssl_status.execute([clean_job])
+    assert clean["degraded"] is False
+    assert clean["degraded_reasons"] == []
+
+
+def test_batch10_enrich_domain_degraded_on_source_failure():
+    """ED-02: reg_info: HTTP 404 → degraded=True, пустой registration ≠ «данных нет»."""
+
+    def fake_nested(tool, args, timeout=15, parent_tool=""):
+        if tool in ("rdap", "whois"):
+            return {"status": "error", "error": "rdap: HTTP 404"}
+        return {"status": "success"}
+
+    with (
+        patch("tools.enrich_domain.execute_nested", side_effect=fake_nested),
+        patch("tools.enrich_domain.resolve_all", return_value=[ipaddress.ip_address("93.184.216.34")]),
+    ):
+        res = enrich_domain.execute(["example.com"])
+    assert res["status"] == "partial"
+    assert res["degraded"] is True
+    assert any("reg_info" in reason and "404" in reason for reason in res["degraded_reasons"])
+
+
+def test_batch10_enrich_domain_clean_run_not_degraded():
+    with (
+        patch("tools.enrich_domain.execute_nested", return_value={"status": "success"}),
+        patch("tools.enrich_domain.resolve_all", return_value=[ipaddress.ip_address("93.184.216.34")]),
+    ):
+        res = enrich_domain.execute(["example.com"])
+    assert res["status"] == "success"
+    assert res["degraded"] is False
+    assert res["degraded_reasons"] == []
+
+
+# --- 3. Авто-ингест dnsx/naabu/httpx в SQLite-граф --------------------------
+
+
+def _dnsx_result() -> dict:
+    return {
+        "domain": "example.com",
+        "records": [
+            {"host": "example.com", "a": ["93.184.216.10"], "aaaa": []},
+            {"host": "www.example.com", "a": ["93.184.216.11"]},
+        ],
+        "returncode": 0,
+    }
+
+
+def _naabu_result() -> dict:
+    return {"status": "success", "target": "93.184.216.10", "open_ports": [80, 443]}
+
+
+def _httpx_result() -> dict:
+    return {
+        "status": "success",
+        "target": "https://example.com",
+        "probes": [
+            {
+                "url": "https://example.com",
+                "input": "example.com",
+                "host": "example.com",
+                "port": 443,
+                "scheme": "https",
+                "status_code": 200,
+                "title": "Example Domain",
+                "webserver": "nginx",
+                "final_url": "https://example.com/",
+                "tls_grab": {
+                    "certificate": {
+                        "cn": "example.com",
+                        "issuer": {"O": "Test CA"},
+                        "not_after": "2027-01-01T00:00:00Z",
+                    }
+                },
+            }
+        ],
+    }
+
+
+def _graph_rows(db_path, table: str) -> list:
+    with fact_graph_mod._connect(db_path) as conn:
+        return conn.execute(f"SELECT * FROM {table}").fetchall()
+
+
+def test_batch10_graph_ingest_dnsx_naabu_httpx(fact_graph_db, monkeypatch):
+    from storage import graph_ingest as graph_ingest_mod
+
+    monkeypatch.delenv("SCANNER_GRAPH_AUTO_INGEST", raising=False)
+
+    dnsx_summary = graph_ingest_mod.ingest_tool_result("dnsx", _dnsx_result())
+    assert dnsx_summary is not None and dnsx_summary["relations"] == 2
+
+    naabu_summary = graph_ingest_mod.ingest_tool_result("naabu", _naabu_result())
+    assert naabu_summary is not None and naabu_summary["relations"] == 2
+
+    httpx_summary = graph_ingest_mod.ingest_tool_result("httpx", _httpx_result())
+    assert httpx_summary is not None and httpx_summary["relations"] >= 4
+
+    # dnsx: domain/subdomain resolves_to ip (confidence=confirmed, source_tool=dnsx).
+    ip_edges = fact_graph_mod.query_graph("ip", "93.184.216.10", db_path=fact_graph_db)
+    resolves = [(e["src"]["value"], e["rel_type"], e["dst"]["value"]) for e in ip_edges["edges"]]
+    assert ("example.com", "resolves_to", "93.184.216.10") in resolves
+    sub = fact_graph_mod.query_graph("subdomain", "www.example.com", db_path=fact_graph_db)
+    assert sub["root"] is not None and sub["root"]["kind"] == "subdomain"
+
+    # naabu: exposes_port со строковым стандартом порта (как в Batch 9).
+    port_edges = fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)
+    exposes = [e for e in port_edges["edges"] if e["rel_type"] == "exposes_port"]
+    assert exposes and exposes[0]["source_tool"] == "naabu"
+    assert exposes[0]["confidence"] == "confirmed"
+
+    # httpx: hosts_url + meta, runs_service, redirects_to, serves_cert.
+    root_edges = fact_graph_mod.query_graph("domain", "example.com", depth=1, db_path=fact_graph_db)
+    rels = {(e["src"]["value"], e["rel_type"], e["dst"]["value"]) for e in root_edges["edges"]}
+    assert ("example.com", "hosts_url", "https://example.com") in rels
+    hosts_url = next(e for e in root_edges["edges"] if e["rel_type"] == "hosts_url")
+    assert hosts_url["meta"]["status_code"] == 200
+    assert hosts_url["meta"]["webserver"] == "nginx"
+
+    port_edges443 = fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)
+    rels443 = {(e["rel_type"], e["src"]["value"], e["dst"]["value"]) for e in port_edges443["edges"]}
+    assert ("runs_service", "443", "nginx") in rels443
+    assert any(rel_type == "serves_cert" and dst.startswith("example.com|test ca|") for rel_type, _, dst in rels443)
+
+    url_edges = fact_graph_mod.query_graph("url", "https://example.com", db_path=fact_graph_db)
+    redirects = [e for e in url_edges["edges"] if e["rel_type"] == "redirects_to"]
+    assert redirects and redirects[0]["dst"]["value"] == "https://example.com/"
+
+    # scan_runs не засоряется без run_id (важно для graph_diff).
+    assert _graph_rows(fact_graph_db, "scan_runs") == []
+
+
+def test_batch10_graph_ingest_run_id_registers_scan_run(fact_graph_db, monkeypatch):
+    from storage import graph_ingest as graph_ingest_mod
+
+    monkeypatch.delenv("SCANNER_GRAPH_AUTO_INGEST", raising=False)
+    summary = graph_ingest_mod.ingest_tool_result("dnsx", _dnsx_result(), run_id="auto-run-1")
+    assert summary is not None
+    runs = _graph_rows(fact_graph_db, "scan_runs")
+    assert len(runs) == 1
+    assert runs[0]["run_id"] == "auto-run-1"
+    assert runs[0]["target"] == "example.com"
+
+
+def test_batch10_graph_ingest_disabled_and_best_effort(fact_graph_db, monkeypatch):
+    from storage import graph_ingest as graph_ingest_mod
+
+    # SCANNER_GRAPH_AUTO_INGEST=0 → no-op.
+    monkeypatch.setenv("SCANNER_GRAPH_AUTO_INGEST", "0")
+    assert graph_ingest_mod.ingest_tool_result("dnsx", _dnsx_result()) is None
+    assert _graph_rows(fact_graph_db, "entities") == []
+    monkeypatch.delenv("SCANNER_GRAPH_AUTO_INGEST")
+
+    # Ошибка БД никогда не ломает ответ инструмента — только None + warning.
+    def boom(*args, **kwargs):
+        raise RuntimeError("sqlite is down")
+
+    monkeypatch.setattr(graph_ingest_mod, "upsert_graph", boom)
+    assert graph_ingest_mod.ingest_tool_result("naabu", _naabu_result()) is None
+
+    # Неподдерживаемый инструмент и ошибочный результат — тоже None.
+    assert graph_ingest_mod.ingest_tool_result("curl", {"status": "success"}) is None
+    assert graph_ingest_mod.ingest_tool_result("dnsx", {"status": "error", "error": "x"}) is None
+
+
+def test_batch10_executor_adds_graph_ingested_marker(monkeypatch):
+    from wrappers import executor as executor_mod
+
+    def fake_ingest(tool, result, *, run_id=None):
+        assert tool == "dnsx"
+        return {"entities": 2, "relations": 3}
+
+    monkeypatch.setattr(executor_mod, "ingest_tool_result", fake_ingest)
+    res = executor_mod._maybe_graph_ingest("dnsx", {"status": "success"})
+    assert res["graph_ingested"] == {"entities": 2, "relations": 3}
+
+    # Прочие инструменты не ингестятся.
+    assert "graph_ingested" not in executor_mod._maybe_graph_ingest("curl", {"status": "success"})
+
+    # Сбой ингеста не ломает основной ответ.
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(executor_mod, "ingest_tool_result", boom)
+    assert executor_mod._maybe_graph_ingest("httpx", {"status": "success"}) == {"status": "success"}
+
+
+def test_batch10_naabu_status_auto_ingests_once(fact_graph_db, tmp_path, monkeypatch):
+    """Async-результат naabu инглестится при чтении finished-статуса, ровно один раз."""
+    from storage import graph_ingest as graph_ingest_mod
+
+    monkeypatch.setattr(naabu_status, "JOBS_DIR", str(tmp_path))
+    monkeypatch.delenv("SCANNER_GRAPH_AUTO_INGEST", raising=False)
+
+    job_id = "77777777-7777-7777-7777-777777777777"
+    job = {
+        "job_id": job_id,
+        "tool": "naabu",
+        "target": "93.184.216.10",
+        "status": "finished",
+        "ports": [80, 443],
+        "start_time": time.time(),
+        "end_time": time.time(),
+    }
+    job_file = tmp_path / f"{job_id}.json"
+    job_file.write_text(json.dumps(job), encoding="utf-8")
+
+    first = naabu_status.execute([job_id])
+    assert first["graph_ingested"]["relations"] == 2
+
+    second = naabu_status.execute([job_id])
+    assert "graph_ingested" not in second  # повторный опрос — без повторной записи
+
+    edges = fact_graph_mod.query_graph("ip", "93.184.216.10", db_path=fact_graph_db)
+    exposes = [e for e in edges["edges"] if e["rel_type"] == "exposes_port"]
+    assert exposes and all(e["seen_count"] == 1 for e in exposes)
+    assert graph_ingest_mod.SUPPORTED_TOOLS == {"dnsx", "naabu", "httpx"}
+
+
+# --- 4. get_runbook: динамический реестр -------------------------------------
+
+_BATCH10_RUNBOOKS = {
+    "domain-baseline",
+    "delta-watch",
+    "ip-triage",
+    "quick-triage",
+    "perimeter",
+    "deep-dfir",
+}
+
+
+def test_batch10_get_runbook_lists_all_six_dynamically():
+    import asyncio
+
+    listing = runbook.execute([*runbook.validate([""])])
+    assert listing["status"] == "success" and listing["action"] == "list"
+    names = {item["name"] for item in listing["runbooks"]}
+    assert names == _BATCH10_RUNBOOKS
+    assert listing["count"] == len(_BATCH10_RUNBOOKS)
+
+    # Описание MCP-инструмента формируется из реестра и содержит все 6 имён.
+    description = mcp_server._runbook_names_for_description()
+    for name in _BATCH10_RUNBOOKS:
+        assert name in description
+
+    # И фактическая схема зарегистрированного MCP-инструмента — тоже.
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    tool = next(t for t in tools if t.name == "get_runbook")
+    assert tool.description
+    for name in _BATCH10_RUNBOOKS:
+        assert name in tool.description

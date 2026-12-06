@@ -1612,18 +1612,39 @@ def graph_diff(
     return execute_tool("graph_diff", [json.dumps(opts, ensure_ascii=False)])
 
 
-@mcp.tool()
+# Batch 10: описание MCP-инструмента и его list-ответ формируются динамически
+# из реестра ранбуков (tools/runbook.py: list_runbooks) — никакого захардкоженного
+# списка. Фолбэк на статический перечень — только если реестр не читается.
+def _runbook_names_for_description() -> str:
+    try:
+        from tools.runbook import list_runbooks
+
+        names = ", ".join(repr(item["name"]) for item in list_runbooks())
+        if names:
+            return names
+    except Exception:
+        pass
+    return "'domain-baseline', 'delta-watch', 'ip-triage', 'quick-triage', 'perimeter', 'deep-dfir'"
+
+
+@mcp.tool(
+    description=(
+        "Retrieve a declarative YAML audit runbook contract "
+        "(or list all available runbooks if name is omitted). "
+        "Available runbooks (built dynamically from the runbook registry): "
+        f"{_runbook_names_for_description()}."
+    )
+)
 def get_runbook(
     name: str | None = None,
 ) -> str:
     """Retrieve a declarative YAML audit runbook contract (or list all available runbooks if name is omitted).
 
-    Available runbooks: 'domain-baseline', 'delta-watch', 'ip-triage',
-    'quick-triage', 'perimeter', 'deep-dfir'.
+    Available runbooks are listed dynamically from the runbook registry
+    (configs/runbooks/*.yaml — see tools/runbook.py); omit `name` to enumerate all.
 
     Args:
-        name: Runbook identifier (e.g. 'domain-baseline', 'delta-watch',
-          'ip-triage', 'quick-triage', 'perimeter', 'deep-dfir'). Omit to list all.
+        name: Runbook identifier. Omit to list all registered runbooks.
     """
     cmd_args = [str(name).strip()] if name else []
     return execute_tool("get_runbook", cmd_args)
