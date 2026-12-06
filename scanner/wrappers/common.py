@@ -32,9 +32,7 @@ DEFAULT_MAX_HTTP_BYTES = 1024 * 1024  # 1 MB
 
 def now() -> str:
     """Current UTC timestamp."""
-    return datetime.now(
-        timezone.utc
-    ).isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def ensure_log_dir() -> None:
@@ -81,7 +79,12 @@ def atomic_write_json(target_path: str | Path, payload: dict) -> None:
     """Atomically write a JSON dictionary to disk via mkstemp + fsync + os.replace."""
     target = str(target_path)
     parent_dir = os.path.dirname(target) or "."
-    os.makedirs(parent_dir, exist_ok=True)
+    try:
+        os.makedirs(parent_dir, exist_ok=True)
+    except OSError as exc:
+        # Понятная ошибка вместо голого OSError от makedirs: вызывающий модуль
+        # оборачивает её в свой статус-ответ.
+        raise OSError(f"Cannot create directory {parent_dir!r}: {exc}") from exc
     fd, tmp_path = tempfile.mkstemp(prefix=".job_", suffix=".tmp", dir=parent_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
@@ -204,6 +207,7 @@ def failure(
 
 def timed(func):
     """Add execution time measurement."""
+
     @wraps(func)
     def wrapper(*args, **kwargs):
         start = time.time()

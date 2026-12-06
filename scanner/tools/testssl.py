@@ -18,7 +18,7 @@ from wrappers.validation import ValidationError, check_target, parse_literal, va
 
 JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
 
-WORKER_TEMPLATE = r'''#!/usr/bin/env python3
+WORKER_TEMPLATE = r"""#!/usr/bin/env python3
 import json
 import os
 import subprocess
@@ -125,21 +125,14 @@ except subprocess.TimeoutExpired:
 except Exception as exc:
     update("error", err=str(exc))
     sys.exit(1)
-'''
+"""
 
 
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) not in {1, 2}:
         raise ValidationError("Usage: testssl <target_host_or_domain> [port]")
 
-    target = (
-        str(args[0])
-        .strip()
-        .replace("https://", "")
-        .replace("http://", "")
-        .split("/")[0]
-        .split(":")[0]
-    )
+    target = str(args[0]).strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
     ok, public_ips, error = check_target(target)
     if not ok:
         raise ValidationError(f"Target validation failed: {error}")
@@ -176,7 +169,10 @@ def execute(args: list, timeout: int = 600) -> dict:
         }
 
     job_id = str(uuid.uuid4())
-    os.makedirs(JOBS_DIR, exist_ok=True)
+    try:
+        os.makedirs(JOBS_DIR, exist_ok=True)
+    except OSError as exc:
+        return {"status": "error", "error": f"Cannot create jobs directory {JOBS_DIR}: {exc}"}
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
     report_json = os.path.join(JOBS_DIR, f"{job_id}_testssl.json")
 

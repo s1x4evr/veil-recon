@@ -25,9 +25,7 @@ NUCLEI_TEMPLATES_DIR = "/opt/tools/nuclei-templates"
 
 # nuclei keeps a dedup/project file; keep it out of jobs/ (the retention sweep deletes
 # stale *.json there) and out of $HOME (the worker runs with HOME=/home/scanner).
-NUCLEI_PROJECT_DIR = os.path.join(
-    os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "nuclei-projects"
-)
+NUCLEI_PROJECT_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "nuclei-projects")
 
 # NU-01: `exposure` добавлен в белый список — он нужен методичке (поиск
 # открытых .git/.env/backup-архивов), но остаётся за теми же ограничителями
@@ -37,7 +35,7 @@ ALLOWED_TAGS = {"tech", "ssl", "dns", "headers", "misconfig", "exposure"}
 
 DEFAULT_TIMEOUT = 300
 
-WORKER_TEMPLATE = r'''
+WORKER_TEMPLATE = r"""
 import json
 import os
 import subprocess
@@ -147,7 +145,7 @@ if proc.returncode != 0:
         (proc.stderr or "").strip()[-1500:] or "no output"
     )
 update_status(status, err=err)
-'''
+"""
 
 
 def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
@@ -159,9 +157,7 @@ def _pin_url(raw_url: str, pinned_ip: str) -> tuple[str, str | None]:
     ip_obj = ipaddress.ip_address(pinned_ip)
     ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
     new_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
-    pinned_url = urllib.parse.urlunsplit(
-        (parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment)
-    )
+    pinned_url = urllib.parse.urlunsplit((parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment))
     return pinned_url, parsed.netloc
 
 
@@ -184,9 +180,7 @@ def validate(args: list) -> list:
         requested_tags = [t.strip().lower() for t in str(args[1]).split(",")]
         invalid = [t for t in requested_tags if t not in ALLOWED_TAGS]
         if invalid:
-            raise ValidationError(
-                f"Unauthorized tags: {invalid}. Allowed tags: {sorted(list(ALLOWED_TAGS))}"
-            )
+            raise ValidationError(f"Unauthorized tags: {invalid}. Allowed tags: {sorted(list(ALLOWED_TAGS))}")
         tag_filter = ",".join(requested_tags)
 
     return [norm_url, pinned_url, host_header or "", hostname, tag_filter]
@@ -198,9 +192,7 @@ def _find_nuclei() -> str:
 
 def _templates_missing() -> bool:
     """SC-02 preflight: True when the offline template set is unavailable."""
-    return not os.path.isdir(NUCLEI_TEMPLATES_DIR) or not any(
-        os.scandir(NUCLEI_TEMPLATES_DIR)
-    )
+    return not os.path.isdir(NUCLEI_TEMPLATES_DIR) or not any(os.scandir(NUCLEI_TEMPLATES_DIR))
 
 
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
@@ -209,7 +201,10 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     else:
         display_url, pinned_url, host_header, clean_host, tag_filter = validate(list(args))
 
-    os.makedirs(JOBS_DIR, mode=0o775, exist_ok=True)
+    try:
+        os.makedirs(JOBS_DIR, mode=0o775, exist_ok=True)
+    except OSError as exc:
+        return {"status": "error", "error": f"Cannot create jobs directory {JOBS_DIR}: {exc}"}
 
     nuclei_bin = _find_nuclei()
     if not os.path.isfile(nuclei_bin):

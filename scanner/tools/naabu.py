@@ -80,7 +80,7 @@ PORT_SPEC_REGEX = re.compile(
     r"^(?:[ut]:)?\d{1,5}(?:-(?:[ut]:)?\d{1,5})?(?:,(?:[ut]:)?\d{1,5}(?:-(?:[ut]:)?\d{1,5})?)*$"
 )
 
-WORKER_TEMPLATE = r'''#!/usr/bin/env python3
+WORKER_TEMPLATE = r"""#!/usr/bin/env python3
 import json
 import os
 import subprocess
@@ -325,7 +325,7 @@ except subprocess.TimeoutExpired:
         update_status("error", err="Scan execution timed out")
 except Exception as exc:
     update_status("error", err=str(exc))
-'''
+"""
 
 
 def _raw_sockets_available() -> bool:
@@ -367,31 +367,18 @@ def _validate_port_range(port_spec: str) -> None:
             p1 = int(re.sub(r"^[ut]:", "", parts[0]))
             p2 = int(re.sub(r"^[ut]:", "", parts[1]))
             if not (1 <= p1 <= 65535 and 1 <= p2 <= 65535) or p1 > p2:
-                raise ValidationError(
-                    f"Invalid port range: '{item}'. Ports must be between 1 and 65535."
-                )
+                raise ValidationError(f"Invalid port range: '{item}'. Ports must be between 1 and 65535.")
         else:
             p = int(cleaned)
             if not (1 <= p <= 65535):
-                raise ValidationError(
-                    f"Invalid port number: '{item}'. Must be between 1 and 65535."
-                )
+                raise ValidationError(f"Invalid port number: '{item}'. Must be between 1 and 65535.")
 
 
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) not in {1, 2}:
-        raise ValidationError(
-            "Usage: naabu <target_ip_or_domain> [profile_name | custom_ports]"
-        )
+        raise ValidationError("Usage: naabu <target_ip_or_domain> [profile_name | custom_ports]")
 
-    target = (
-        str(args[0])
-        .strip()
-        .replace("https://", "")
-        .replace("http://", "")
-        .split("/")[0]
-        .split(":")[0]
-    )
+    target = str(args[0]).strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
     ok, resolved_ips, error = check_target(target)
     if not ok:
         raise ValidationError(f"Target validation failed: {error}")
@@ -427,7 +414,10 @@ def execute(args: list, timeout: int = 300) -> dict:
         return {"status": "error", "error": f"Naabu binary not found: {naabu_bin}"}
 
     job_id = str(uuid.uuid4())
-    os.makedirs(JOBS_DIR, exist_ok=True)
+    try:
+        os.makedirs(JOBS_DIR, exist_ok=True)
+    except OSError as exc:
+        return {"status": "error", "error": f"Cannot create jobs directory {JOBS_DIR}: {exc}"}
     job_file = os.path.join(JOBS_DIR, f"{job_id}.json")
 
     now_ts = time.time()
