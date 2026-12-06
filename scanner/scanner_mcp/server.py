@@ -160,11 +160,32 @@ def _request(
 # ============================================================
 
 
+def _stringify_args(args: list) -> list[str]:
+    """Batch 9.2: контракт Scanner API /execute — каждый элемент args СТРОКА.
+
+    MCP-клиенты (LLM) регулярно присылают в list-параметры bool/числа (например
+    head_only=True вместо флага -I или header как ["K: V"]) — раньше не-строка
+    доходила до tools/curl.validate и падала с «All arguments must be strings».
+    Приводим каждый элемент через str(); вложенные списки/словари отклоняются
+    явно, чтобы не превращать их в невалидные python-repr аргументы.
+    """
+    out: list[str] = []
+    for item in args:
+        if isinstance(item, (list, tuple, dict)):
+            raise TypeError(
+                f"Argument {item!r} must be a plain string, number or boolean "
+                "(nested lists/objects are not valid tool arguments)."
+            )
+        out.append(str(item))
+    return out
+
+
 def call_scanner_api(
     tool: str,
     args: list[str],
     timeout: float = API_TIMEOUT,
 ) -> dict:
+    args = _stringify_args(args)
     effective_timeout = max(1, int(timeout))
     result = _request(
         "POST",
@@ -476,7 +497,10 @@ def curl(
         args: Legacy argument list fallback.
     """
     if args:
-        return execute_tool("curl", args)
+        # Legacy-путь: args от LLM могут содержать не-строки — сериализация
+        # выполняется в call_scanner_api(_stringify_args), здесь только проверяем,
+        # что список плоский.
+        return execute_tool("curl", _stringify_args(args))
     if not url:
         raise ValueError("Parameter 'url' is required.")
 
@@ -1496,6 +1520,8 @@ def graph_upsert(
     """
     opts: dict = {}
     if entities:
+        # Batch 9.2: meta может содержать не-строковые значения — сериализуем
+        # как есть (json.dumps справится), но сами entities обязаны быть dicts.
         opts["entities"] = entities
     if relations:
         opts["relations"] = relations
@@ -1539,8 +1565,11 @@ def graph_query(
         limit: Max edges returned (default 50, maximum 200).
     """
     opts: dict = {
-        "kind": kind,
-        "value": value,
+        # Batch 9.2: нормализация здесь дублирует graph_upsert (strip+lower) —
+        # запрос по "AS202051" находит узел "as202051" независимо от регистра
+        # клиента (query_graph нормализует повторно, это cheap idempotent).
+        "kind": str(kind).strip().lower(),
+        "value": str(value).strip().lower(),
         "depth": _graph_int(depth, "depth"),
         "limit": _graph_int(limit, "limit"),
     }

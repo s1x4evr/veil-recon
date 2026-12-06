@@ -486,7 +486,11 @@ def query_graph(
     limit: int = DEFAULT_QUERY_LIMIT,
     db_path: str | Path | None = None,
 ) -> dict:
-    """Обход графа от корня ``(kind, value)`` на глубину 1-2."""
+    """Обход графа от корня ``(kind, value)`` на глубину 1-2.
+
+    Batch 9.2: ``value`` нормализуется тем же ``_normalize_value`` (strip + lower),
+    что и при ``graph_upsert`` — запрос по ``AS202051`` находит узел ``as202051``.
+    """
     root_kind = _check_kind(kind)
     root_value = _normalize_value(value, "value")
 

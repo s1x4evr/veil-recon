@@ -2805,3 +2805,113 @@ def test_batch9_graph_tools_registered_and_no_slot():
     # graph_query MCP-обёртка отклоняет нечисловой depth до похода в API.
     with pytest.raises(ValueError, match="integer"):
         mcp_server.graph_query("domain", "example.com", depth="deep")  # type: ignore[arg-type]
+
+
+# ==============================================================================
+# Batch 9.2 — регрессии боевого QA-прогона: screenshot viewport, curl args, graph_query
+# ==============================================================================
+
+
+def test_batch92_mcp_curl_serializes_non_string_args(monkeypatch):
+    """Batch 9.2: MCP-клиент шлёт head_only=True / headers=list — до Scanner API
+    доходят ТОЛЬКО строки (регрессия «All arguments must be strings»)."""
+    captured: dict = {}
+
+    def fake_call_api(tool, args, timeout=None):
+        captured["tool"] = tool
+        captured["args"] = args
+        # Инвариант контракта /execute: каждый аргумент — строка.
+        assert all(isinstance(a, str) for a in args), f"non-string arg leaked: {args!r}"
+        return {"status": "success"}
+
+    monkeypatch.setattr(mcp_server, "call_scanner_api", fake_call_api)
+
+    # 1. head_only=True и headers=list из structured-вызова MCP.
+    mcp_server.curl(url="https://example.com", head_only=True, headers=["Host: origin.example", "User-Agent: qa"])
+    assert captured["tool"] == "curl"
+    assert captured["args"] == ["-I", "-H", "Host: origin.example", "-H", "User-Agent: qa", "https://example.com"]
+
+    # 2. Legacy args-список с не-строками (bool/числа от LLM).
+    mcp_server.curl(args=[True, "https://example.com"])
+    assert captured["args"] == ["True", "https://example.com"]
+
+    # 3. Вложенные структуры отклоняются явно, а не превращаются в python-repr.
+    with pytest.raises(TypeError, match="nested"):
+        mcp_server.curl(args=[["-I"], "https://example.com"])
+
+    # 4. Сквозная проверка: валидаторы tools/curl не встречают «All arguments must be strings»
+    # после сериализации из _stringify_args.
+    serialized = mcp_server._stringify_args([True, 5, "https://example.com"])
+    assert serialized == ["True", "5", "https://example.com"]
+
+
+def test_batch92_browser_screenshot_sets_window_size(tmp_path, monkeypatch):
+    """Batch 9.2: /screenshot эмулирует живой browserless v2 — 1280px окно даёт
+    viewport ~1280×(≤800), а не дефолтные обрезанные 780/945; HTTP 400 не возвращается."""
+    captured: dict = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        png = _PNG_MAGIC + (16).to_bytes(4, "big") + b"IHDR"
+        png += (1280).to_bytes(4, "big") + (800).to_bytes(4, "big") + b"\x00" * 100
+        return _fake_browserless_resp(png)
+
+    monkeypatch.setattr(browser, "SCREENSHOT_DIR", tmp_path / "batch92-shots")
+    with (
+        patch("wrappers.validation.check_target", return_value=(True, ["93.184.216.34"], "")),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        res = browser.execute(["https://example.com", None, {"screenshot": True}])
+
+    assert res["status"] == "success", res.get("error")
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(captured["url"]).query)
+    launch = json.loads(query["launch"][0])
+    assert "--window-size=1280,800" in launch.get("args", []), (
+        "без --window-size browserless отдаёт дефолтный обрезанный viewport (780×493)"
+    )
+    assert res["viewport"] == {"width": 1280, "height": 800}
+
+
+def test_batch92_graph_query_case_insensitive_value(fact_graph_db):
+    """Batch 9.2: graph_query('asn', 'AS202051') находит узел 'as202051',
+    загруженный как graph_upsert с тем же значением — нормализация совпадает."""
+    _graph_upsert(
+        entities=[{"kind": "asn", "value": "AS202051"}],
+        relations=[
+            {
+                "src_kind": "asn",
+                "src_value": "AS202051",
+                "rel_type": "belongs_to_asn",
+                "dst_kind": "ip",
+                "dst_value": "93.184.216.34",
+            }
+        ],
+    )
+
+    # Прямой вызов query_graph с исходным регистром — корень должен находиться.
+    res = fact_graph_mod.query_graph("ASN", "AS202051", db_path=fact_graph_db)
+    assert res["root"] is not None, "graph_query не нашёл узел 'as202051' по входу 'AS202051'"
+    assert res["root"]["kind"] == "asn"
+    assert res["root"]["value"] == "as202051"
+    assert res["edges"], "обход графа не вернул рёбра узла"
+
+    # Сквозной путь через tool-обёртку graph_query (как его дёргает MCP).
+    from tools import graph_query as graph_query_tool
+
+    validated = graph_query_tool.validate([json.dumps({"kind": "asn", "value": " AS202051 "})])
+    tool_res = graph_query_tool.execute([*validated])
+    assert tool_res["status"] == "success"
+    assert tool_res["root"]["value"] == "as202051"
+
+    # MCP-обёртка нормализует value до отправки в API (регрессия Batch 9.2).
+    captured: dict = {}
+
+    def fake_execute_tool(tool, args, timeout=None):
+        captured["args"] = args
+        return json.dumps({"status": "success"})
+
+    with patch.object(mcp_server, "execute_tool", fake_execute_tool):
+        mcp_server.graph_query("asn", "AS202051")
+    opts = json.loads(captured["args"][0])
+    assert opts["kind"] == "asn"
+    assert opts["value"] == "as202051"

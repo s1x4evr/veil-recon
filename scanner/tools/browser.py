@@ -48,6 +48,11 @@ CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
     "--disable-gpu",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-features=AsyncDns",
+    # Batch 9.2: headless-дефолт Chromium в browserless даёт viewport 780×493,
+    # что обрезало страницу на скриншотах. Фиксируем 1280×800 (эквивалент
+    # page.setViewportSize) через launch arg — v2 /screenshot не принимает
+    # width/height в query и не поддерживает viewport в body.options.
+    "--window-size=1280,800",
 )
 
 # ---------------------------------------------------------------------------
