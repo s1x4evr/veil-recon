@@ -264,12 +264,16 @@ def _save_screenshot(png: bytes, hostname: str) -> dict:
     day_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{digest[:12]}_{_sanitize_host_for_path(hostname)}.png"
     target = day_dir / filename
+    # Batch 8.2: общий volume osint-uploads читают и другие uid (Hermes — 10000);
+    # mkstemp даёт 0600 и mkdir — 0700/0755 по umask, поэтому права выставляются явно.
+    day_dir.chmod(0o755)
     fd, tmp_path = tempfile.mkstemp(prefix=".shot_", suffix=".tmp", dir=str(day_dir))
     try:
         with os.fdopen(fd, "wb") as tmp_f:
             tmp_f.write(png)
             tmp_f.flush()
             os.fsync(tmp_f.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
     except BaseException:
         try:

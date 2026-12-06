@@ -2165,6 +2165,10 @@ def test_batch8_browser_fetch_screenshot_saves_png_with_metadata(tmp_path, monke
     assert res["screenshot_bytes"] == len(_PNG_BYTES)
     # Реальный размер PNG читается из IHDR (viewport как query v2 не поддерживает).
     assert res["viewport"] == {"width": 1440, "height": 900}
+    # Batch 8.2: общий volume osint-uploads читают другие uid (Hermes 10000) —
+    # PNG обязан быть 0644, подкаталог даты — 0755 (иначе PermissionError у читателя).
+    assert (os.stat(path).st_mode & 0o444) == 0o444
+    assert (os.stat(path.parent).st_mode & 0o111) == 0o111
     assert not any("base64" in k for k in res)
     assert len(json.dumps(res)) < 2000
 
