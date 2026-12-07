@@ -47,7 +47,7 @@ phases:
         tool: subfinder
         async: true
         args: ["{{target}}"]
-        poll_with: job_status
+        poll_with: subfinder_status
         on_finished:
           call: asset_snapshot
           args:

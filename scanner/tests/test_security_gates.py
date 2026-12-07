@@ -3316,7 +3316,11 @@ def test_batch10_executor_adds_graph_ingested_marker(monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(executor_mod, "ingest_tool_result", boom)
-    assert executor_mod._maybe_graph_ingest("httpx", {"status": "success"}) == {"status": "success"}
+    res = executor_mod._maybe_graph_ingest("httpx", {"status": "success"})
+    # Batch 11 (F2-1): основной ответ цел, но сбой больше не молчалив —
+    # в ответе появляется компактное поле graph_ingest_error.
+    assert res["status"] == "success"
+    assert isinstance(res.get("graph_ingest_error"), str) and res["graph_ingest_error"]
 
 
 def test_batch10_naabu_status_auto_ingests_once(fact_graph_db, tmp_path, monkeypatch):
@@ -3383,3 +3387,216 @@ def test_batch10_get_runbook_lists_all_six_dynamically():
     assert tool.description
     for name in _BATCH10_RUNBOOKS:
         assert name in tool.description
+
+
+# ==============================================================================
+# Batch 11: Hardening & Hygiene
+# ==============================================================================
+
+
+def test_batch11_is_scanner_process_requires_scanner_markers(monkeypatch):
+    """F1-2: _is_scanner_process матчит только сканер/воркер, не любой python."""
+    from wrappers import limits as limits_mod
+
+    class FakePath:
+        def __init__(self, cmdline: str):
+            self._raw = cmdline.encode()
+
+        def is_file(self):
+            return True
+
+        def read_bytes(self):
+            return self._raw
+
+    def with_cmdline(cmdline: str):
+        monkeypatch.setattr(limits_mod, "Path", lambda p: FakePath(cmdline))
+
+    # Посторонний python-процесс (переиспользованный PID) — НЕ сканер.
+    with_cmdline("python3\x00/tmp/other.py\x00")
+    assert limits_mod._is_scanner_process(4242) is False
+    with_cmdline("python3\x00-m\x00http.server\x00")
+    assert limits_mod._is_scanner_process(4242) is False
+
+    # Процессы сканера/воркера — матчатся.
+    with_cmdline("/opt/venv/bin/python3\x00/opt/scanner/scanner_mcp/server.py\x00")
+    assert limits_mod._is_scanner_process(4242) is True
+    with_cmdline("/opt/venv/bin/python3\x00-c\x00cfg=...job_file...update_status...\x00")
+    assert limits_mod._is_scanner_process(4242) is True
+    with_cmdline("python3\x00/opt/scanner/api/server.py\x00")
+    assert limits_mod._is_scanner_process(4242) is True
+
+
+def test_batch11_stale_lock_never_unlinks_while_holder_alive(tmp_path: Path, monkeypatch):
+    """F1-2: lock-файл не удаляется, пока держатель жив; inode не разрывается."""
+    import signal as signal_mod
+
+    from wrappers import limits as limits_mod
+
+    lock_file = tmp_path / "execution.lock"
+    monkeypatch.setattr(limits_mod, "LOCK_FILE", lock_file)
+    monkeypatch.setattr(limits_mod, "STALE_LOCK_GRACE_SECONDS", 0.1)
+
+    # 1. TTL истёк, держатель жив (SIGTERM игнорируется) → False, файл цел, SIGTERM отправлен.
+    lock_file.write_text(f"4242:{time.time() - 5}\n", encoding="utf-8")
+    monkeypatch.setattr(limits_mod, "_is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(limits_mod, "_is_scanner_process", lambda pid: True)
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(limits_mod.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    assert limits_mod._check_and_break_stale_lock() is False
+    assert lock_file.exists()
+    assert sent == [(4242, signal_mod.SIGTERM)]
+
+    # 2. Держатель — не сканер → SIGTERM не шлётся вообще, файл цел.
+    sent.clear()
+    monkeypatch.setattr(limits_mod, "_is_scanner_process", lambda pid: False)
+    assert limits_mod._check_and_break_stale_lock() is False
+    assert lock_file.exists()
+    assert sent == []
+
+    # 3. Мёртвый держатель → True (flock освободится ядром), но unlink по-прежнему нет.
+    monkeypatch.setattr(limits_mod, "_is_pid_alive", lambda pid: False)
+    assert limits_mod._check_and_break_stale_lock() is True
+    assert lock_file.exists()
+
+    # 4. Невалидное содержимое → ничего не рвём.
+    lock_file.write_text("garbage\n", encoding="utf-8")
+    assert limits_mod._check_and_break_stale_lock() is False
+    assert lock_file.exists()
+
+
+def test_batch11_submit_persists_before_enqueue(tmp_path: Path, monkeypatch):
+    """F1-4: job-файл создаётся строго до постановки job_id в очередь."""
+    monkeypatch.setattr("api.jobs.BASE_DIR", tmp_path)
+    (tmp_path / "jobs").mkdir(parents=True, exist_ok=True)
+
+    jm = JobManager()
+    jm._stop_retention.set()
+
+    events: list[str] = []
+    orig_persist = jm._persist
+
+    def rec_persist(job):
+        events.append("persist")
+        orig_persist(job)
+
+    orig_put = jm.queue.put_nowait
+
+    def rec_put(item):
+        events.append("enqueue")
+        return orig_put(item)
+
+    monkeypatch.setattr(jm, "_persist", rec_persist)
+    jm.queue.put_nowait = rec_put
+
+    job = jm.submit("dns", ["example.com"])
+
+    assert events[0] == "persist"
+    assert "enqueue" in events
+    assert events.index("enqueue") > events.index("persist")
+    # job-файл уже существует в момент submit-возврата.
+    assert jm._job_file(job.job_id).exists()
+
+
+def test_batch11_graph_ingest_error_visible_without_breaking_response(monkeypatch):
+    """F2-1: сбой ингеста не ломает ответ инструмента и виден через graph_ingest_error."""
+    from wrappers import executor as executor_mod
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("sqlite is down")
+
+    monkeypatch.setattr(executor_mod, "ingest_tool_result", boom)
+    res = executor_mod._maybe_graph_ingest("dnsx", {"status": "success", "target": "example.com"})
+    assert res["status"] == "success"
+    assert res["target"] == "example.com"
+    assert res["graph_ingest_error"].startswith("sqlite is down")
+    assert len(res["graph_ingest_error"]) <= 200
+
+
+def test_batch11_nmap_status_promotes_scan_meta_to_top_level(tmp_path: Path, monkeypatch):
+    """ports/profile/mode присутствуют на верхнем уровне ответа nmap_status."""
+    monkeypatch.setattr(nmap_status, "JOBS_DIR", str(tmp_path))
+
+    job_id = "99999999-9999-9999-9999-999999999999"
+    # Вариант 1: метаданные job без profile/ports/mode — fallback из results[0].
+    job = {
+        "job_id": job_id,
+        "tool": "nmap",
+        "status": "finished",
+        "target": "1.1.1.1",
+        "results": [{"mode": "default", "returncode": 0, "stdout": "80/tcp open http\n", "stderr": ""}],
+        "start_time": time.time(),
+        "end_time": time.time(),
+    }
+    (tmp_path / f"{job_id}.json").write_text(json.dumps(job), encoding="utf-8")
+
+    res = nmap_status.execute([job_id])
+    assert res["status"] == "finished"
+    assert "ports" in res and "profile" in res and "mode" in res
+    assert res["profile"] == "default"  # fallback: label первого результата
+    assert res["mode"] == "default"
+
+    # Вариант 2: метаданные job приоритетнее results[0].
+    job["profile"] = "services"
+    job["ports"] = "80,443"
+    job["mode"] = "syn"
+    (tmp_path / f"{job_id}.json").write_text(json.dumps(job), encoding="utf-8")
+
+    res = nmap_status.execute([job_id])
+    assert res["profile"] == "services"
+    assert res["ports"] == "80,443"
+    assert res["mode"] == "syn"
+
+
+def test_batch11_browser_screenshot_reports_captured_at_and_final_url(tmp_path: Path, monkeypatch):
+    """screenshot=True: ответ содержит captured_at_utc и final_url."""
+    monkeypatch.setattr(browser, "SCREENSHOT_DIR", tmp_path / "screenshots")
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+    class FakeResp:
+        headers = {"X-Response-Code": "200", "X-Final-Url": "https://example.com/landing"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return png[:size] if size and size > 0 else png
+
+    monkeypatch.setattr(browser.urllib.request, "urlopen", lambda req, timeout=None: FakeResp())
+
+    res = browser.execute(["https://example.com", None, {"screenshot": True}])
+    assert res["status"] == "success"
+    assert res["final_url"] == "https://example.com/landing"
+    # ISO-8601 UTC timestamp валиден.
+    parsed = datetime.fromisoformat(res["captured_at_utc"])
+    assert parsed.tzinfo is not None
+
+    # Без заголовка X-Final-Url — final_url равен исходному (нормализованному) URL.
+    class NoRedirectResp(FakeResp):
+        headers = {"X-Response-Code": "200"}
+
+    monkeypatch.setattr(browser.urllib.request, "urlopen", lambda req, timeout=None: NoRedirectResp())
+    res = browser.execute(["https://example.com", None, {"screenshot": True}])
+    assert res["final_url"] == "https://example.com"
+    assert res["captured_at_utc"]
+
+
+def test_batch11_runbooks_match_tool_contracts():
+    """DRIFT: quick-triage bulk_dns(domains=...) и perimeter poll_with=subfinder_status."""
+    quick = yaml.safe_load((REPO_ROOT / "configs" / "runbooks" / "quick-triage.yaml").read_text(encoding="utf-8"))
+    sweep = next(step for step in quick["steps"] if step["id"] == "subdomain_sweep")
+    assert sweep["tool"] == "bulk_dns"
+    assert "domains" in sweep["args"] and "targets" not in sweep["args"]
+
+    # enrich_ip: note перечисляет фактические источники и квоты.
+    enrich = next(step for step in quick["steps"] if step["tool"] == "enrich_ip")
+    note = enrich["note"].lower()
+    for source in ("rdap", "shodan_ip", "abuseipdb", "abuse_ch", "virustotal"):
+        assert source in note
+    assert "quota" in note
+
+    perimeter = yaml.safe_load((REPO_ROOT / "configs" / "runbooks" / "perimeter.yaml").read_text(encoding="utf-8"))
+    subfinder = next(step for step in perimeter["phases"]["passive_warp_only"]["steps"] if step["tool"] == "subfinder")
+    assert subfinder["poll_with"] == "subfinder_status"

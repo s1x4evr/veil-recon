@@ -23,6 +23,24 @@ LOCK_DIR = BASE_DIR / "locks"
 LOCK_FILE = LOCK_DIR / "execution.lock"
 DEFAULT_LOCK_TTL = 120.0
 
+# Batch 11 (F1-2): grace-окно на завершение процесса после SIGTERM и шаг опроса
+# живости держателя лока перед повторной попыткой flock.
+STALE_LOCK_GRACE_SECONDS = 2.0
+STALE_LOCK_POLL_SECONDS = 0.05
+
+# Batch 11 (F1-2): узкий список признаков именно процесса сканера/воркера.
+# Голое подстроке "python" здесь места нет: при переиспользовании PID посторонний
+# интерпретатор не должен получать SIGTERM.
+SCANNER_CMDLINE_MARKERS = (
+    "scanner_mcp",
+    "api.server",
+    "api/server",
+    "wrappers",
+    "scanner",
+    "job_file",  # inline async-воркеры (tools/nmap.py WORKER_TEMPLATE и др.)
+    "update_status",  # ...
+)
+
 
 def _ensure_lock_dir() -> None:
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
@@ -39,52 +57,73 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def _is_scanner_process(pid: int) -> bool:
-    """Verify via /proc that PID still belongs to a Python/scanner process."""
+    """Verify via /proc that PID belongs to a scanner/worker process.
+
+    Batch 11 (F1-2): матчится только cmdline с явными признаками сканера
+    (scanner/scanner_mcp/wrappers/api.server или inline-воркер с job_file),
+    а не любая python-команда — при переиспользовании PID посторонний процесс
+    не получает SIGTERM.
+    """
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     try:
         if not cmdline_path.is_file():
             return False
         raw = cmdline_path.read_bytes().decode("utf-8", errors="ignore").lower()
-        return any(token in raw for token in ("python", "scanner", "uvicorn", "gunicorn"))
-    except Exception:
+        return any(marker in raw for marker in SCANNER_CMDLINE_MARKERS)
+    except OSError:
         return False
 
 
 def _check_and_break_stale_lock() -> bool:
-    """Check whether lock owner is dead or lock TTL expired, and recover safely."""
+    """Decide whether retrying flock on the same lock inode can now succeed.
+
+    Batch 11 (F1-2): файл лока больше НИКОГДА не удаляется. unlink разрывает
+    inode: старый держатель остаётся с flock на удалённом inode, а новый
+    процесс «захватывает» другой — два владельца у одного lock-файла. Вместо
+    этого мы либо ждём смерти держателя (flock освобождается ядром
+    автоматически при выходе процесса), либо отказываемся (вернуть False).
+    Вызывающий код после True повторает flock на том же inode.
+    """
     if not LOCK_FILE.exists():
         return False
 
     try:
         content = LOCK_FILE.read_text(encoding="utf-8").strip()
         if not content or ":" not in content:
-            LOCK_FILE.unlink(missing_ok=True)
-            return True
+            # Держателя не опознать (файл ещё не заполнен или повреждён):
+            # ничего не рвём — повторная попытка flock безопасна по определению
+            # (если держателя нет, flock пройдёт; если есть — ExecutionLimitError).
+            return False
 
         parts = content.split(":", 1)
         lock_pid = int(parts[0])
         expires_at = float(parts[1])
-        now = time.time()
+    except (OSError, ValueError):
+        return False
 
-        # 1. Process no longer exists in OS -> safe to remove stale lock file
-        if not _is_pid_alive(lock_pid):
-            LOCK_FILE.unlink(missing_ok=True)
-            return True
-
-        # 2. Lock TTL expired -> only send graceful SIGTERM if PID is a worker (never self)
-        if now > expires_at:
-            if lock_pid != os.getpid() and _is_scanner_process(lock_pid):
-                try:
-                    os.kill(lock_pid, signal.SIGTERM)
-                    time.sleep(0.2)
-                except OSError:
-                    pass
-            LOCK_FILE.unlink(missing_ok=True)
-            return True
-
-    except Exception:
-        LOCK_FILE.unlink(missing_ok=True)
+    # 1. Держателя в ОС уже нет — flock на этом inode автоматически освобождён.
+    if not _is_pid_alive(lock_pid):
         return True
+
+    # 2. Никогда не «ломем» лока сами себе.
+    if lock_pid == os.getpid():
+        return False
+
+    # 3. TTL истёк → SIGTERM только подтверждённому процессу сканера/воркера,
+    #    затем короткий цикл ожидания его смерти перед повторной попыткой.
+    if time.time() > expires_at and _is_scanner_process(lock_pid):
+        try:
+            os.kill(lock_pid, signal.SIGTERM)
+        except OSError:
+            return not _is_pid_alive(lock_pid)
+
+        deadline = time.monotonic() + STALE_LOCK_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            if not _is_pid_alive(lock_pid):
+                return True
+            time.sleep(STALE_LOCK_POLL_SECONDS)
+        # Держатель всё ещё жив: inode не трогаем, повторять futile.
+        return False
 
     return False
 
@@ -97,13 +136,9 @@ def _acquire(lock_file, ttl: float = DEFAULT_LOCK_TTL) -> None:
             try:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ExecutionLimitError(
-                    "Another scanner process is already running"
-                ) from exc
+                raise ExecutionLimitError("Another scanner process is already running") from exc
         else:
-            raise ExecutionLimitError(
-                "Another scanner process is already running"
-            ) from exc
+            raise ExecutionLimitError("Another scanner process is already running") from exc
 
     try:
         lock_file.seek(0)

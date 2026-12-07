@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from .limits import (
     execution_slot,
 )
 from .policy import check_tool
+
+logger = logging.getLogger("scanner.executor")
 
 NO_SLOT_TOOLS = {
     "bulk_ip",
@@ -58,15 +61,24 @@ GRAPH_AUTO_INGEST_TOOLS = {"dnsx", "naabu", "httpx"}
 
 
 def _maybe_graph_ingest(tool: str, result: Any) -> Any:
-    """Best-effort авто-ингест: сбой графа никогда не ломает ответ инструмента."""
+    """Best-effort авто-ингест: сбой графа никогда не ломает ответ инструмента.
+
+    Batch 11 (F2-1): сбой больше не глотается молча — фиксируется через
+    logger.warning, а в ответ добавляется компактное поле `graph_ingest_error`
+    (контракт best-effort сохраняется: основной ответ инструмента не ломается).
+    """
     if tool not in GRAPH_AUTO_INGEST_TOOLS or not isinstance(result, dict):
         return result
     try:
         summary = ingest_tool_result(tool, result)
         if summary:
             result["graph_ingested"] = summary
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("graph auto-ingest failed for tool=%s: %s", tool, exc)
+        try:
+            result["graph_ingest_error"] = str(exc)[:200]
+        except Exception:
+            pass
     return result
 
 

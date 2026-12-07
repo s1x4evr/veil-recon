@@ -519,6 +519,12 @@ def _screenshot_request(
 
             saved = _save_screenshot(png, target_host)
 
+            # Batch 11: метаданные момента съёмки и итоговый URL после редиректов.
+            # browserless может вернуть итоговый адрес в заголовке ответа;
+            # если редиректов не было (или заголовка нет) — исходный url.
+            captured_at_utc = datetime.now(timezone.utc).isoformat()
+            final_url = resp.headers.get("X-Final-Url") or resp.headers.get("X-FinalURL") or norm_url
+
             if target_status is not None and target_status >= 400:
                 overall = "error"
             else:
@@ -528,6 +534,8 @@ def _screenshot_request(
                 "status": overall,
                 "mode": "screenshot",
                 "url": url,
+                "final_url": final_url,
+                "captured_at_utc": captured_at_utc,
                 "http_status": target_status,
                 "screenshot_path": saved["path"],
                 "screenshot_sha256": saved["sha256"],

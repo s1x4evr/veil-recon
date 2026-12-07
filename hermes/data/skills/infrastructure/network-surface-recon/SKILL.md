@@ -62,7 +62,7 @@ Methodology aligns with:
    - **Filesystem:** `/tmp` is forbidden for tool input/output (`validate_path_within` rejects it and symlinks); the Hermes↔scanner exchange dir is the external volume `osint-uploads` mounted at `/opt/data/uploads` on both sides.
    - **nmap runtime:** runs as uid 1001 with `CAP_NET_RAW` via the `nmap_run` helper (`--privileged --noninteractive` are added by the wrapper) — do not try to pass `-u`.
 
-## 3. Scanner MCP Toolset (`v1.30.0` — 70 Tools)
+## 3. Scanner MCP Toolset (`v1.30.0` — 73 Tools)
 
 Full parameter schemas and error decoders: `references/scanner-tool-catalog.md` and `references/argument-contracts-and-pitfalls.md`.
 

@@ -33,6 +33,30 @@ def validate(args: list) -> list:
     return [job_id]
 
 
+def _first_result_mode(job: dict):
+    """Batch 11: fallback-источник profile/mode — label первого результата."""
+    results = job.get("results") or []
+    if results and isinstance(results[0], dict):
+        mode = results[0].get("mode")
+        return mode if isinstance(mode, str) and mode else None
+    return None
+
+
+def _scan_meta(job: dict) -> dict:
+    """ports/profile/mode на верхнем уровне ответа.
+
+    Batch 11: если на верхнем уровне значения нет в метаданных job, берём их
+    из results[0] (`mode` — label запущенной команды), чтобы потребителю не
+    приходилось парсить вложенный results[].
+    """
+    first_mode = _first_result_mode(job)
+    return {
+        "profile": job.get("profile") or first_mode,
+        "ports": job.get("ports"),
+        "mode": job.get("mode") or first_mode,
+    }
+
+
 def _worker_alive(pid) -> bool:
     try:
         pid = int(pid)
@@ -70,7 +94,8 @@ def execute(args: list, timeout: int = 10) -> dict:
 
     status = job.get("status", "queued")
     target = job.get("target")
-    profile = job.get("profile")
+    scan_meta = _scan_meta(job)
+    profile = scan_meta["profile"]
 
     if status in ("finished", "error"):
         elapsed = job.get("elapsed_seconds")
@@ -80,10 +105,10 @@ def execute(args: list, timeout: int = 10) -> dict:
         result = {
             "status": status,
             "job_id": job_id,
-            "profile": profile,
+            "profile": scan_meta["profile"],
             "target": target,
-            "ports": job.get("ports"),
-            "mode": job.get("mode"),
+            "ports": scan_meta["ports"],
+            "mode": scan_meta["mode"],
             "results": job.get("results", []),
             "elapsed_seconds": elapsed,
             "error": job.get("error"),
@@ -105,6 +130,8 @@ def execute(args: list, timeout: int = 10) -> dict:
                 "job_id": job_id,
                 "profile": profile,
                 "target": target,
+                "ports": scan_meta["ports"],
+                "mode": scan_meta["mode"],
                 "elapsed_seconds": round(age, 2),
                 "message": "Nmap worker is initializing.",
             }
@@ -115,6 +142,8 @@ def execute(args: list, timeout: int = 10) -> dict:
             "job_id": job_id,
             "profile": profile,
             "target": target,
+            "ports": scan_meta["ports"],
+            "mode": scan_meta["mode"],
             "elapsed_seconds": round(time.time() - job.get("start_time", time.time()), 2),
             "message": "Nmap scan is currently running.",
         }
@@ -132,6 +161,8 @@ def execute(args: list, timeout: int = 10) -> dict:
         "job_id": job_id,
         "profile": profile,
         "target": target,
+        "ports": scan_meta["ports"],
+        "mode": scan_meta["mode"],
         "results": job.get("results", []),
         "error": job["error"],
     }

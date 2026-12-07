@@ -88,7 +88,9 @@ MAX_FINDINGS_IN_JOB = 500
 PREVIEW_FINDINGS = 50
 MAX_WORDLIST_BYTES = 16 * 1024 * 1024
 
-MAX_CONCURRENT_JOBS = 3
+# Внутренний параллелизм ОДНОГО задания gobuster (сколько воркеров на скан);
+# глобальный слот исполнения при этом = 1 (execution_slot в wrappers/limits.py).
+INTERNAL_WORKERS = 3
 LOCK_DIR = Path(
     os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"),
     "locks",
@@ -144,9 +146,7 @@ def parse_gobuster_output(mode: str, text: str) -> list[dict]:
                     finding = {
                         "subdomain": str(record["subdomain"]).strip(),
                         "ips": [
-                            str(ip).strip()
-                            for ip in (record.get("ips") or record.get("ip") or [])
-                            if str(ip).strip()
+                            str(ip).strip() for ip in (record.get("ips") or record.get("ip") or []) if str(ip).strip()
                         ],
                         "cname": record.get("cname"),
                     }
@@ -184,16 +184,8 @@ def parse_gobuster_output(mode: str, text: str) -> list[dict]:
                 finding = {
                     "path": path,
                     "status": int(match.group("status")),
-                    "size": (
-                        int(match.group("size"))
-                        if match.group("size") is not None
-                        else None
-                    ),
-                    "redirect": (
-                        match.group("location").strip()
-                        if match.group("location")
-                        else None
-                    ),
+                    "size": (int(match.group("size")) if match.group("size") is not None else None),
+                    "redirect": (match.group("location").strip() if match.group("location") else None),
                 }
                 key = f"dir:{path}:{finding['status']}"
                 if key not in seen:
@@ -207,11 +199,7 @@ def parse_gobuster_output(mode: str, text: str) -> list[dict]:
                     "vhost": match.group("vhost").strip(),
                     "status": int(match.group("status")),
                     "size": int(match.group("size")),
-                    "redirect": (
-                        match.group("location").strip()
-                        if match.group("location")
-                        else None
-                    ),
+                    "redirect": (match.group("location").strip() if match.group("location") else None),
                 }
                 key = f"vhost:{finding['vhost']}:{finding['status']}"
                 if key not in seen:
@@ -222,11 +210,7 @@ def parse_gobuster_output(mode: str, text: str) -> list[dict]:
             match = _DNS_LINE_RE.match(line)
             if match and match.group("subdomain"):
                 subdomain = match.group("subdomain").strip()
-                ips = [
-                    ip.strip()
-                    for ip in (match.group("ips") or "").split(",")
-                    if ip.strip()
-                ]
+                ips = [ip.strip() for ip in (match.group("ips") or "").split(",") if ip.strip()]
                 finding = {
                     "subdomain": subdomain,
                     "ips": ips,
@@ -260,8 +244,7 @@ def resolve_wordlist(value: str) -> tuple[str, str]:
 
     if os.path.isabs(relative) or relative.startswith("~"):
         raise ValidationError(
-            "Absolute paths are not allowed; use a SecLists alias or a "
-            f"path relative to {WORDLISTS_ROOT}"
+            f"Absolute paths are not allowed; use a SecLists alias or a path relative to {WORDLISTS_ROOT}"
         )
 
     candidate = WORDLISTS_ROOT / relative
@@ -276,18 +259,14 @@ def resolve_wordlist(value: str) -> tuple[str, str]:
         ) from None
 
     if resolved != root and root not in resolved.parents:
-        raise ValidationError(
-            f"Wordlist escapes the whitelist directory: {value}"
-        )
+        raise ValidationError(f"Wordlist escapes the whitelist directory: {value}")
 
     if not resolved.is_file():
         raise ValidationError(f"Wordlist is not a regular file: {value}")
 
     try:
         if resolved.stat().st_size > MAX_WORDLIST_BYTES:
-            raise ValidationError(
-                f"Wordlist is too large (max {MAX_WORDLIST_BYTES} bytes)"
-            )
+            raise ValidationError(f"Wordlist is too large (max {MAX_WORDLIST_BYTES} bytes)")
     except OSError:
         raise ValidationError(f"Cannot stat wordlist: {value}") from None
 
@@ -295,11 +274,7 @@ def resolve_wordlist(value: str) -> tuple[str, str]:
 
 
 def validate_extensions(raw: str) -> str:
-    extensions = [
-        ext.strip().lower().lstrip(".")
-        for ext in raw.split(",")
-        if ext.strip()
-    ]
+    extensions = [ext.strip().lower().lstrip(".") for ext in raw.split(",") if ext.strip()]
 
     if not extensions:
         return ""
@@ -309,9 +284,7 @@ def validate_extensions(raw: str) -> str:
 
     for ext in extensions:
         if not EXTENSION_RE.fullmatch(ext):
-            raise ValidationError(
-                f"Illegal extension: '{ext}' (allowed: 1-6 chars, a-z0-9)"
-            )
+            raise ValidationError(f"Illegal extension: '{ext}' (allowed: 1-6 chars, a-z0-9)")
 
     return ",".join(dict.fromkeys(extensions))
 
@@ -322,22 +295,15 @@ def validate_exclude_length(raw: str) -> str:
         return ""
 
     if len(specs) > MAX_EXCLUDE_LENGTH_SPECS:
-        raise ValidationError(
-            f"Too many --exclude-length values (max {MAX_EXCLUDE_LENGTH_SPECS})"
-        )
+        raise ValidationError(f"Too many --exclude-length values (max {MAX_EXCLUDE_LENGTH_SPECS})")
 
     for spec in specs:
         if not EXCLUDE_LENGTH_RE.fullmatch(spec):
-            raise ValidationError(
-                f"Illegal --exclude-length value: '{spec}' "
-                "(allowed: N or N-M, digits only)"
-            )
+            raise ValidationError(f"Illegal --exclude-length value: '{spec}' (allowed: N or N-M, digits only)")
         if "-" in spec:
             lo, hi = spec.split("-", 1)
             if int(lo) > int(hi):
-                raise ValidationError(
-                    f"Invalid --exclude-length range: '{spec}'"
-                )
+                raise ValidationError(f"Invalid --exclude-length range: '{spec}'")
 
     return ",".join(dict.fromkeys(specs))
 
@@ -348,9 +314,7 @@ def validate_wildcard(raw: str) -> bool:
         return True
     if value in WILDCARD_FALSE_TOKENS:
         return False
-    raise ValidationError(
-        f"Invalid --wildcard value: '{raw}' (expected true/false)"
-    )
+    raise ValidationError(f"Invalid --wildcard value: '{raw}' (expected true/false)")
 
 
 def _validate_url(raw_target: str) -> tuple[str, list[str]]:
@@ -384,9 +348,7 @@ def _validate_url(raw_target: str) -> tuple[str, list[str]]:
 
     ok, public_ips, error = check_target(hostname)
     if not ok:
-        raise ValidationError(
-            f"SSRF check rejected target '{hostname}': {error}"
-        )
+        raise ValidationError(f"SSRF check rejected target '{hostname}': {error}")
 
     path = parsed.path or ""
     if len(path) > 256:
@@ -426,7 +388,7 @@ def _acquire_job_slot():
     except OSError:
         return None
 
-    for slot in range(MAX_CONCURRENT_JOBS):
+    for slot in range(INTERNAL_WORKERS):
         slot_path = LOCK_DIR / f"slot{slot}.lock"
         try:
             fd = os.open(slot_path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -489,9 +451,7 @@ def validate(args: list) -> list:
         except ValueError:
             raise ValidationError("Threads must be an integer") from None
         if threads < 1 or threads > MAX_THREADS:
-            raise ValidationError(
-                f"Threads must be between 1 and {MAX_THREADS}"
-            )
+            raise ValidationError(f"Threads must be between 1 and {MAX_THREADS}")
 
     extensions = ""
     if len(rest) >= 4 and str(rest[3]).strip():
@@ -504,34 +464,24 @@ def validate(args: list) -> list:
         try:
             delay_ms = int(str(rest[4]).strip())
         except ValueError:
-            raise ValidationError(
-                "Delay must be an integer (milliseconds)"
-            ) from None
+            raise ValidationError("Delay must be an integer (milliseconds)") from None
         if delay_ms < 0 or delay_ms > MAX_DELAY_MS:
-            raise ValidationError(
-                f"Delay must be between 0 and {MAX_DELAY_MS} ms"
-            )
+            raise ValidationError(f"Delay must be between 0 and {MAX_DELAY_MS} ms")
 
     wildcard = False
     if len(rest) >= 6 and str(rest[5]).strip():
         if mode not in {"dir", "dns"}:
-            raise ValidationError(
-                "--wildcard is only supported in 'dir' or 'dns' mode"
-            )
+            raise ValidationError("--wildcard is only supported in 'dir' or 'dns' mode")
         wildcard = validate_wildcard(str(rest[5]))
 
     exclude_length = ""
     if len(rest) >= 7 and str(rest[6]).strip():
         if mode != "dir":
-            raise ValidationError(
-                "--exclude-length is only supported in 'dir' mode"
-            )
+            raise ValidationError("--exclude-length is only supported in 'dir' mode")
         exclude_length = validate_exclude_length(str(rest[6]))
 
     if wildcard and exclude_length:
-        raise ValidationError(
-            "Use either --wildcard or --exclude-length, not both"
-        )
+        raise ValidationError("Use either --wildcard or --exclude-length, not both")
 
     return [
         mode,
@@ -547,7 +497,7 @@ def validate(args: list) -> list:
     ]
 
 
-WORKER_TEMPLATE = r'''
+WORKER_TEMPLATE = r"""
 import json
 import os
 import subprocess
@@ -742,7 +692,7 @@ if proc.returncode != 0 and not findings:
     sys.exit(1)
 
 update_status("finished", returncode=proc.returncode, stderr_tail=stderr_tail or None)
-'''
+"""
 
 
 def _count_entries(wordlist_path: str) -> int:
@@ -786,7 +736,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "status": "error",
             "error": (
                 f"Too many concurrent gobuster jobs "
-                f"(max {MAX_CONCURRENT_JOBS}). Poll gobuster_status "
+                f"(max {INTERNAL_WORKERS}). Poll gobuster_status "
                 "for running jobs or wait for them to finish."
             ),
         }
@@ -845,9 +795,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "exclude_length": exclude_length,
         }
 
-        worker_script = WORKER_TEMPLATE.replace(
-            "__CFG_JSON__", repr(json.dumps(cfg))
-        )
+        worker_script = WORKER_TEMPLATE.replace("__CFG_JSON__", repr(json.dumps(cfg)))
 
         subprocess.Popen(
             [sys.executable or "python3", "-c", worker_script],

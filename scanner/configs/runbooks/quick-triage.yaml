@@ -43,7 +43,7 @@ steps:
     when: "target_type == 'ip'"
     args:
       ip: "{{target}}"
-    note: "Free/passive aggregation only (InternetDB, RDAP, abuse.ch). Paid providers stay behind escalation_rules."
+    note: "Fact sources: rdap, shodan_ip, abuseipdb, abuse_ch, virustotal. Paid sources burn quotas — check api_limits first, escalate per escalation_rules."
 
   - id: passive_enrichment_domain
     tool: enrich_domain
@@ -56,8 +56,8 @@ steps:
     when: "target_type == 'domain'"
     tool: bulk_dns
     args:
-      targets: "{{discovered_or_seed_hosts}}"
-    note: "Bulk passive DNS over known/seed hosts; separates live names from NXDOMAIN without touching them over L3."
+      domains: "{{discovered_or_seed_hosts}}"
+    note: "Bulk passive DNS over known/seed hosts (bulk_dns takes domains=[...]); separates live names from NXDOMAIN without touching them over L3."
 
   - id: web_probe
     tool: httpx

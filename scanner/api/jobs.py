@@ -43,11 +43,7 @@ class Job:
 
     status: str = "queued"
 
-    created_at: str = field(
-        default_factory=lambda: datetime.now(
-            timezone.utc
-        ).isoformat()
-    )
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     started_at: str | None = None
     finished_at: str | None = None
@@ -67,9 +63,7 @@ class JobManager:
         max_queue_size: int = MAX_QUEUE_SIZE,
         retention_seconds: int = JOB_RETENTION_SECONDS,
     ):
-        self.queue: Queue[str] = Queue(
-            maxsize=max_queue_size
-        )
+        self.queue: Queue[str] = Queue(maxsize=max_queue_size)
 
         self.jobs: dict[str, Job] = {}
 
@@ -102,10 +96,7 @@ class JobManager:
     def _retention_loop(self) -> None:
         """Periodically drop finished jobs older than the retention window."""
 
-        while not self._stop_retention.wait(
-            RETENTION_SWEEP_INTERVAL_SECONDS
-        ):
-
+        while not self._stop_retention.wait(RETENTION_SWEEP_INTERVAL_SECONDS):
             try:
                 self._sweep_finished_jobs()
             except Exception:
@@ -127,9 +118,7 @@ class JobManager:
                     continue
 
                 try:
-                    finished_ts = datetime.fromisoformat(
-                        job.finished_at
-                    ).timestamp()
+                    finished_ts = datetime.fromisoformat(job.finished_at).timestamp()
                 except (TypeError, ValueError):
                     continue
 
@@ -158,8 +147,7 @@ class JobManager:
 
                     end_time = meta.get("end_time")
                     should_remove = (
-                        status in TERMINAL_JOB_STATUSES
-                        and (end_time is None or float(end_time) < cutoff)
+                        status in TERMINAL_JOB_STATUSES and (end_time is None or float(end_time) < cutoff)
                     ) or mtime < (now - max(self.retention_seconds * 2, 7200))
 
                     if should_remove:
@@ -193,9 +181,7 @@ class JobManager:
 
     @staticmethod
     def _now() -> str:
-        return datetime.now(
-            timezone.utc
-        ).isoformat()
+        return datetime.now(timezone.utc).isoformat()
 
     @staticmethod
     def _job_file(job_id: str):
@@ -239,10 +225,14 @@ class JobManager:
         with self.lock:
             self.jobs[job.job_id] = job
 
+        # Batch 11 (F1-4): сначала persist, затем enqueue. Иначе воркер мог
+        # забрать job_id из очереди и записать состояние раньше, чем submit()
+        # успел создать job-файл: GET /jobs/<id> между enqueue и persist
+        # отдавал бы «Job not found» для уже принятого job.
+        self._persist(job)
+
         try:
-            self.queue.put_nowait(
-                job.job_id
-            )
+            self.queue.put_nowait(job.job_id)
 
         except Full as exc:
             with self.lock:
@@ -250,14 +240,19 @@ class JobManager:
                     job.job_id,
                     None,
                 )
+            # Очередь полна — job не принят: убираем уже записанный job-файл,
+            # чтобы retention не чистил осиротевший артефакт, а GET /jobs/<id>
+            # не находил несуществующую задачу.
+            try:
+                self._job_file(job.job_id).unlink(missing_ok=True)
+            except OSError:
+                pass
 
             raise RuntimeError(
                 "Scanner job queue is full "
                 f"(capacity {self.queue.maxsize}). Retry after a running job "
                 "finishes; job_status of an already accepted job still works."
             ) from exc
-
-        self._persist(job)
 
         return job
 
@@ -301,21 +296,14 @@ class JobManager:
     def _worker_loop(self) -> None:
 
         while True:
-
             job_id = self.queue.get()
 
             try:
-                self._run_job(
-                    job_id
-                )
+                self._run_job(job_id)
 
             except Exception as exc:
-
                 with self.lock:
-
-                    job = self.jobs.get(
-                        job_id
-                    )
+                    job = self.jobs.get(job_id)
 
                     if job is not None:
                         job.status = "error"
@@ -324,10 +312,7 @@ class JobManager:
                         job.result = {
                             "status": "error",
                             "data": None,
-                            "error": (
-                                "Job worker failure: "
-                                f"{exc}"
-                            ),
+                            "error": (f"Job worker failure: {exc}"),
                         }
                         self._persist(job)
 
@@ -344,10 +329,7 @@ class JobManager:
     ) -> None:
 
         with self.lock:
-
-            job = self.jobs.get(
-                job_id
-            )
+            job = self.jobs.get(job_id)
 
             if job is None:
                 return
@@ -358,7 +340,6 @@ class JobManager:
         self._persist(job)
 
         try:
-
             result = execute(
                 job.tool,
                 job.args,
@@ -367,12 +348,7 @@ class JobManager:
             )
 
             with self.lock:
-
-                job.status = (
-                    "success"
-                    if result.get("status") == "success"
-                    else "error"
-                )
+                job.status = "success" if result.get("status") == "success" else "error"
 
                 job.result = result
 
@@ -381,9 +357,7 @@ class JobManager:
             self._persist(job)
 
         except Exception as exc:
-
             with self.lock:
-
                 job.status = "error"
 
                 job.result = {

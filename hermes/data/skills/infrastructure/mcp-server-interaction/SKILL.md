@@ -12,7 +12,7 @@ license: MIT
 
 
 ## When to Use
-Use when the user points you at the `scanner` MCP server (`http://scanner:8081/mcp`) and asks to run one of its 70 tools, but the tool is not auto-loaded into the current session's tool registry. Streamable HTTP transport uses plain JSON-RPC 2.0 over `POST`, so Python `urllib.request` is sufficient.
+Use when the user points you at the `scanner` MCP server (`http://scanner:8081/mcp`) and asks to run one of its 73 tools, but the tool is not auto-loaded into the current session's tool registry. Streamable HTTP transport uses plain JSON-RPC 2.0 over `POST`, so Python `urllib.request` is sufficient.
 
 Also use for:
 - Discovering live tool schemas via `tools/list` when the client index lags after a container rebuild.
