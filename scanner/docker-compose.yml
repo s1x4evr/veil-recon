@@ -92,6 +92,12 @@ services:
         aliases:
           - scanner-api
 
+      # Batch 12: выделенная internal-сеть для web_search-бэкенда. searxng
+      # исключён из hermes-scanner; scanner достукивается до него по-прежнему
+      # по имени searxng:8080 (alias на scanner-searxng), а SEARXNG_URL
+      # менять не нужно.
+      scanner-searxng:
+
     ports: []
 
 # X-01/X-06: сети и volume создаёт bootstrap-networks.sh (external, идемпотентно).
@@ -107,3 +113,9 @@ networks:
   hermes-scanner:
     external: true
     name: hermes-scanner
+
+  # Batch 12: internal-сеть «scanner <-> searxng».
+  # Создаётся bootstrap-networks.sh (external: true, --internal).
+  scanner-searxng:
+    external: true
+    name: scanner-searxng

@@ -72,7 +72,7 @@ hermes gateway [-h] [--accept-hooks]
 `run` — «Run gateway in foreground (recommended for WSL and Docker)» — именно он стоит в compose
 `command: [gateway, run]`.
 
-## 5. compose (`hermes/docker-compose.yml`) — состояние после Batch 1–3B
+## 5. compose (`hermes/docker-compose.yml`) — состояние после Batch 12
 
 | Пункт | Значение |
 | --- | --- |
@@ -85,21 +85,34 @@ hermes gateway [-h] [--accept-hooks]
 | `healthcheck` | `pgrep -f 'hermes_cl[i].main'` — `hermes gateway status` возвращает rc=0 и когда демон не запущен; паттерн в скобках нужен, чтобы `pgrep` не находил собственную командную строку |
 | `volumes` | `./data:/opt/data` + `osint-uploads:/opt/data/uploads` (HM-05: тот же external volume, что у `scanner`) |
 | `command` | `gateway run` |
-| networks | `hermes_default` (`gw_priority: 100`, **не** internal — агенту штатно нужен прямой выход к LLM-API и Telegram Bot API), `hermes-scanner` (`gw_priority: 0`, internal, шлюз `172.30.0.2`) — HM-07 |
-| `networks` / `volumes` верхнего уровня | все `external: true` — создаются `bootstrap-networks.sh` до `docker compose up` |
+| networks | Batch 12: только internal-сети — `hermes-egress` (gw_priority 0, к `hermes-egress-proxy:3128`) и `hermes-scanner` (gw_priority 0, шлюз `172.30.0.2`). Прежнее не-internal исключение HM-07 (`hermes_default`, прямой egress к LLM-API/Telegram) **отменено**: внешний трафик идёт строго через allowlist-прокси |
+| environment (Batch 12) | `HTTP_PROXY/HTTPS_PROXY/http_proxy/https_proxy = http://hermes-egress-proxy:3128`, `NO_PROXY/no_proxy = scanner,scanner-api,localhost,127.0.0.1`, `HF_HUB_OFFLINE=1` |
+| `depends_on` | `hermes-egress-proxy` (Batch 12) |
 
-⚠️ **Что всё ещё мешает подъёму** (проверено 2026-12-01): каталог называется `data/` (раскладка `Data/` vs `./data`
-из старого замера исправлена), но секреты в репозиторий не коммитятся — `hermes/data/.env` отсутствует:
+## 5a. `hermes-egress-proxy` (Batch 12 — Network Containment & Egress Allowlist)
 
-```text
-$ docker compose config
-env file /home/ubuntu/scanner/work/hermes/data/.env not found:
-stat /home/ubuntu/scanner/work/hermes/data/.env: no such file or directory
-exit=1
-```
+Единственный выход `hermes` в интернет — sidecar tinyproxy (`hermes/egress-proxy/`, образ `alpine:3.21` + `tinyproxy` 1.11.2, пользователь `tinyproxy`):
 
-Порядок подъёма: `bootstrap-networks.sh` → `cp hermes/data/.env.example hermes/data/.env` (заполнить ключи,
-`chmod 600`) → `docker compose -f hermes/docker-compose.yml up -d`.
+| Пункт | Значение |
+| --- | --- |
+| Сети | `hermes-egress` (external, **internal: true**, 172.22.0.0/16 — от `hermes`) + `egress-uplink` (compose-managed bridge — uplink в интернет; порт на хост НЕ публикуется, `ports: []`) |
+| Порт | `3128`, доступен только из `hermes-egress` по имени `hermes-egress-proxy:3128` |
+| Фильтрация | `Filter /etc/tinyproxy/allowlist` + `FilterDefaultDeny Yes` + `FilterExtended On` + `FilterURLs Off` (фильтр по хосту, работает для HTTPS CONNECT) |
+| Allowlist | `^api\.telegram\.org$`, `(^|\.)openrouter\.ai$`, `(^|\.)anymodel\.org$` |
+| Порты туннеля | только `ConnectPort 443` — CONNECT на 8443/22/… отбивается (`403 Access violation`) |
+| Hardening | `cap_drop: ALL`, `no-new-privileges:true`, `read_only: true`, tmpfs `/tmp` + `/run/tinyproxy`, IPv6 отключён, `mem_limit 64m` |
+| Лог | CONNECT/отказы → stdout (`docker logs`); в tinyproxy 1.11.2 демонизация по умолчанию, в foreground нужен флаг `-d` (учтено в CMD), `LogFile`/`LogSyslog` в этой сборке отсутствуют |
+| Smoke-тесты (пройдены) | `api.telegram.org`/`openrouter.ai` → `200 Connection established`; `1.1.1.1`, `example.com` → `403 Filtered`; `openrouter.ai:8443` → `403 Access violation` |
+
+**Изоляция searxng (там же, Batch 12):** `searxng` исключён из `hermes-scanner` — `hermes` больше не видит `searxng:8080` в обход `scanner`. Добавлена отдельная internal-сеть `scanner-searxng` (172.21.0.0/16, alias `searxng`), к которой подключены только `scanner` и `searxng`; `web_search` (`SEARXNG_URL=http://searxng:8080/search`) не затронут.
+
+## 5b. Порядок подъёма (Batch 12)
+
+⚠️ Секреты в репозиторий не коммитятся — `hermes/data/.env` отсутствует, и без него `docker compose config` падает (HM-02). Порядок подъёма:
+
+1. `sudo ./bootstrap-networks.sh` (создаст `hermes-egress` и `scanner-searxng`; на хостах со старыми сетями — см. план выкатки Batch 12);
+2. `cp hermes/data/.env.example hermes/data/.env` (заполнить ключи, `chmod 600`);
+3. `docker compose -f hermes/docker-compose.yml up -d --build` (собирает образ `hermes-egress-proxy` локально).
 
 ## 6. См. также
 

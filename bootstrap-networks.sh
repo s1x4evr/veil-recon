@@ -29,11 +29,21 @@ NETWORKS=(
     "vpn-gate_vpn-internal|172.30.0.0/24|172.30.0.1|true"
     # Собственный egress шлюза к пиру AmneziaWG. Единственная НЕ-internal сеть шлюза.
     "vpn-gate_vpn-egress|172.31.0.0/24|172.31.0.1|false"
-    # Hermes <-> scanner/searxng. Обязана быть internal: иначе default via 172.18.0.1 (X-01).
+    # Hermes <-> scanner. Обязана быть internal: иначе default via 172.18.0.1 (X-01).
+    # С Batch 12 сеть связывает только hermes и scanner (searxng из неё исключён,
+    # а прямой egress у hermes закрыт — см. hermes-egress).
     "hermes-scanner|172.18.0.0/16|172.18.0.1|true"
-    # Сеть агента Hermes. Осознанно НЕ internal: Hermes штатно ходит напрямую в LLM-API
-    # и Telegram (документированное исключение, HM-07).
-    "hermes_default|172.19.0.0/16|172.19.0.1|false"
+    # scanner <-> searxng (Batch 12). Заменила совместное нахождение searxng и
+    # scanner в hermes-scanner: hermes больше не видит searxng:8080, а scanner
+    # продолжает достукиваться до web_search-бэкенда. Обязана быть internal.
+    "scanner-searxng|172.21.0.0/16|172.21.0.1|true"
+    # Hermes <-> hermes-egress-proxy (Batch 12). Internal: у hermes нет шлюза
+    # наружу, единственный путь в интернет — CONNECT-прокси hermes-egress-proxy:3128
+    # с allowlist доменов (hermes/egress-proxy). Прямой выход через эту сеть невозможен.
+    "hermes-egress|172.22.0.0/16|172.22.0.1|true"
+    # Сеть hermes_default УДАЛЕНА спецификацией (Batch 12): она была не-internal и
+    # давала hermes прямой нефильтрованный egress (находка self-containment аудита).
+    # При выкатке: docker network rm hermes_default, если сеть ещё существует.
 )
 
 # Internal-сети, внутри которых живёт роутер-контейнер (vpn-gateway).
@@ -45,7 +55,7 @@ NETWORKS=(
 # не работает: кадры не доходят до veth шлюза. Исключения ЗАПЕРЕНЫ на внутримостовую
 # коммутацию (-i BR -o BR): они не должны принимать трафик с моста на другие
 # интерфейсы хоста, иначе обходятся DOCKER-ISOLATION и vpn-gateway (прямой доступ
-# клиентов в vpn-gate_vpn-egress / hermes_default). Правила идемпотентны; имена br-*
+# клиентов в vpn-gate_vpn-egress). Правила идемпотентны; имена br-*
 # пересчитываются от ID сети, устаревшие (после --recreate) вычищаются; прежняя
 # широкая пара (без -o BR / с --ctstate) удаляется явно.
 ROUTED_INTERNALS=("vpn-gate_vpn-internal")

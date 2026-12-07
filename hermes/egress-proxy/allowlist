@@ -1,0 +1,6 @@
+# hermes-egress-proxy: разрешённые внешние хосты (extended regex, одна запись
+# на строку; FilterDefaultDeny Yes — всё остальное отбивается 403 Filtered).
+# Штатные внешние зависимости агента Hermes (HM-07): LLM-API и Telegram Bot API.
+^api\.telegram\.org$
+(^|\.)openrouter\.ai$
+(^|\.)anymodel\.org$

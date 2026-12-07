@@ -8,6 +8,19 @@ services:
       HERMES_UID: "10000"
       HERMES_GID: "10000"
 
+      # Batch 12 (Network Containment): весь внешний трафик агента — только через
+      # sidecar hermes-egress-proxy (tinyproxy с allowlist доменов). Контейнер
+      # hermes подключён лишь к internal-сетям, прямого egress/DNS у него нет.
+      # NO_PROXY — обход прокси для scanner MCP (hermes-scanner, internal).
+      HTTP_PROXY: "http://hermes-egress-proxy:3128"
+      HTTPS_PROXY: "http://hermes-egress-proxy:3128"
+      http_proxy: "http://hermes-egress-proxy:3128"
+      https_proxy: "http://hermes-egress-proxy:3128"
+      NO_PROXY: "scanner,scanner-api,localhost,127.0.0.1"
+      no_proxy: "scanner,scanner-api,localhost,127.0.0.1"
+      # HF Hub не должен пытаться качать модели/датасеты напрямую в обход прокси.
+      HF_HUB_OFFLINE: "1"
+
     # HM-02: файл обязателен — без него `docker compose config` падает, а агент
     # стартует без ключей провайдеров. Шаблон: ./data/.env.example
     env_file:
@@ -56,26 +69,82 @@ services:
       - gateway
       - run
 
+    # Batch 12: прокси должен быть поднят до агента, иначе первый же внешний
+    # вызов (LLM-API) упадёт на connect к несуществующему endpoint'у.
+    depends_on:
+      - hermes-egress-proxy
+
     networks:
-      # HM-07: ОСОЗНАННОЕ ИСКЛЮЧЕНИЕ из правила «весь egress через vpn-gateway».
-      # hermes_default НЕ internal: агенту штатно нужен прямой выход к LLM-API
-      # (openrouter.ai, anymodel.org) и к Telegram Bot API. Сканер целей через
-      # этот контейнер не ходит: все внешние проверки идут строго через MCP `scanner`
-      # (hermes-scanner, gw_priority: 0 → шлюз 172.30.0.2).
-      hermes_default:
-        gw_priority: 100
+      # Batch 12: hermes НЕ подключён ни к одной не-internal сети. Прямой egress
+      # закрыт (бывшее исключение HM-07 про hermes_default отменено): наружу —
+      # только через hermes-egress-proxy:3128 (allowlist + CONNECT 443 only),
+      # к scanner — по hermes-scanner (internal, gw_priority: 0 → шлюз 172.30.0.2).
+      hermes-egress:
+        gw_priority: 0
       hermes-scanner:
         gw_priority: 0
+
+  # ── Batch 12: sidecar egress-прокси с allowlist доменов ────────────────────
+  # Единственный выход hermes в интернет. На хост не публикуется (ports: []),
+  # доступен только из internal-сети hermes-egress по имени hermes-egress-proxy:3128.
+  hermes-egress-proxy:
+    build:
+      context: ./egress-proxy
+    image: hermes-egress-proxy:local
+    container_name: hermes-egress-proxy
+    restart: unless-stopped
+    user: tinyproxy
+
+    # Хост-овой выход в интернет получает через compose-управляемый bridge
+    # egress-uplink (NAT хоста). На internal-сети hermes-egress у прокси
+    # дефолтного маршрута нет — именно так hermes остаётся изолирован.
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run/tinyproxy:rw,noexec,nosuid,size=8m
+
+    mem_limit: 64m
+    cpus: 0.5
+    pids_limit: 128
+
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x tinyproxy > /dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+    ports: []
+
+    networks:
+      hermes-egress:
+        gw_priority: 0
+      egress-uplink:
+        gw_priority: 100
 
 volumes:
   osint-uploads:
     external: true
 
 networks:
-  hermes_default:
-    name: hermes_default
-    external: true
-
   hermes-scanner:
     external: true
     name: hermes-scanner
+
+  # Batch 12: internal-сеть «hermes <-> hermes-egress-proxy».
+  # Создаётся bootstrap-networks.sh (external: true, --internal).
+  hermes-egress:
+    external: true
+    name: hermes-egress
+
+  # Batch 12: НЕ external — compose-управляемый bridge для uplink'а прокси
+  # в интернет (обычный NAT). Сам hermes к ней не подключён.
+  egress-uplink:
+    driver: bridge

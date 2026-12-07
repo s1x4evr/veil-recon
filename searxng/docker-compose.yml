@@ -48,7 +48,11 @@ services:
     networks:
       vpn-internal:
         ipv4_address: 172.30.0.4
-      hermes-scanner:
+      # Batch 12: searxng ИСКЛЮЧЁН из hermes-scanner — hermes больше не может
+      # звать searxng:8080 напрямую в обход scanner (`web_search` MCP).
+      # Отдельная internal-сеть scanner-searxng: scanner (web_search) по-прежнему
+      # резолвит searxng по имени через alias, но только со стороны scanner.
+      scanner-searxng:
         aliases:
           - searxng
           - searxng-api
@@ -60,6 +64,8 @@ networks:
     external: true
     name: vpn-gate_vpn-internal
 
-  hermes-scanner:
+  # Batch 12: internal-сеть «scanner <-> searxng» вместо совместного
+  # hermes-scanner. Создаётся bootstrap-networks.sh (external: true, --internal).
+  scanner-searxng:
     external: true
-    name: hermes-scanner
+    name: scanner-searxng
