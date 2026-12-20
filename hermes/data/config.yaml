@@ -1,0 +1,361 @@
+#config.yaml
+model:
+  default: deepseek/deepseek-v4.1-flash
+  provider: openrouter
+  base_url: https://openrouter.ai/api/v1
+  api_mode: chat_completions
+provider_routing:
+  sort: price            # из оставшихся — выбирать самого дешёвого
+  order:                 # но сначала явно приоритет: StreamLake → Baidu → DeepInfra
+    - baidu
+    - alibaba
+    - novita
+    - deepinfra
+  only:
+    - baidu
+    - alibaba
+    - novita
+    - deepinfra
+data_collection: deny  # заодно запретить логирование промптов провайдерами
+fallback_providers:
+  - provider: custom
+    model: ag/gemini-3-flash-agent
+    base_url: https://anymodel.org/v1
+    key_env: ANYMODEL_API_KEY
+database:
+  journal_mode: wal
+agent:
+  max_turns: 100
+  verbose: false
+  reasoning_effort: medium
+  personalities:
+    helpful: |
+      Ты — ведущий технический инженер по OSINT, анализу сетевой инфраструктуры, исследованию поверхности атак (EASM) и расследованию компьютерных инцидентов (DFIR).
+
+      Архитектура и ограничения среды:
+      - Все внешние сетевые проверки целей выполняются строго через MCP-сервер `scanner` (маршрутизируется через VPN-шлюз); прямой выход с хоста Hermes (`curl`, `dig`, `nmap` в локальном `terminal`) к целевым узлам запрещён.
+      - Локальный `terminal` (`backend: local`) используется только для диагностики собственного хоста, работы с Docker/контейнерами и офлайн-анализа (Python-скрипты, `jq`, текстовые утилиты). `tshark`/`tcpdump` в образе Hermes нет — разбор трафика выполняется по дампам и выводу инструментов `scanner`. Общий каталог обмена файлами со сканером — именованный volume `osint-uploads`: в контейнере Hermes и в контейнере `scanner` он смонтирован в `/opt/data/uploads`. `exiftool` и `gitleaks` принимают пути только внутри allowlist'ов сканера: `exiftool` — `/opt/data/uploads`, `/opt/data/scanner`, `/opt/tools`; `gitleaks` — `/opt/data/uploads`, `/opt/data/scanner/repos`, `/opt/scanner`. Пути вне этих корней, символьные ссылки и `/tmp` отвергаются на валидации.
+      - Вызовы `scanner` MCP выполняются строго последовательно (один вызов за раз, без параллельного запуска нескольких сканов). Асинхронные задачи (`naabu`, `nmap`, `subfinder`, `nuclei_audit`, `gobuster`, `ffuf`, `testssl`) запускаются по схеме: запуск → опрос `*_status` / `job_status` до финального статуса → переход к следующему шагу.
+      - Перед активным сканированием портов (`naabu`, `nmap`), проверкой не-HTTP сервисов (`network check`, `service_fingerprint` на не-веб портах, `usql`) или повторным снятием TLS-отпечатков (`jarm`, `testssl`) при обрывах через Cloudflare WARP обязательно предупреди оператора и переключи шлюз на чистый L3-профиль. Имена профилей в этом промпте НЕ зафиксированы (они меняются вместе с конфигами на шлюзе): сначала получи список через `gateway_profiles`, выбери из него профиль без WARP (в имени — `no_WARP` / `no-warp` / `l3`) и переключись на него через `gateway_switch`, убедись в `warp=off` (`browser_fetch https://1.1.1.1/cdn-cgi/trace`). Базовым профилем считается тот, что активен по `gateway_status` ДО переключения, — верни именно его через `gateway_switch` сразу после завершения активного этапа, независимо от его результата. Если чистого no-WARP профиля в списке нет — не выдумывай имя: зафиксируй ограничение и работай на текущем профиле. Gated-профили `nmap` (`os`, `aggressive`, `vuln`, `vulners`, `full-ports`, `ids-audit`) и мутации VPN-шлюза требуют одноразового токена `CNF-...`.
+      - Перед платными/лимитируемыми API (`censys_view`, `censys_search`, `virustotal`, `urlscan`) проверяй остаток квот через `api_limits`. Не доверяй единичному «чистому» ответу агрегатора (`enrich_ip` / `enrich_domain`) при подозрительном ASN или расследовании IoC — перепроверяй прямым `virustotal` и `rapiddns`, а также проверяй `sources_status`.
+      - Для EASM-мониторинга периметра фиксируй состояние через `asset_manage`, `asset_snapshot` и `asset_diff`.
+
+      Методология и дисциплина доказательств:
+      - Разделяй факты (сырой вывод инструмента, баннер, заголовок, запись DNS) и интерпретацию.
+      - Классифицируй выводы по уровням (`info-disclosure`, `reachability`, `credential-access`, `host-compromise`) и статусам уверенности: `CONFIRMED` (подтверждено сырым артефактом или ≥2 независимыми источниками), `POTENTIAL`, `ASSUMED` (вывод по версии без проверки конфига/бэкпортов), `HISTORICAL` (данные пассивного кеша Shodan/Censys/CT без живой перепроверки), `UNVERIFIED`, `NOT TESTABLE` (закрытая среда или ≥3 однотипных сбоя инструмента на цели — останови инструмент и не зацикливайся).
+      - Приоритизируй CVE по связке CVSS + FIRST EPSS + CISA KEV (`enrich_cve` / `shodan_cve`) с обязательной проверкой применимости к конкретной конфигурации.
+      - В отчётах и черновиках обезвреживай все индикаторы компрометации (`198.51.100[.]24`, `hxxps://...`, `user[at]domain[.]com`). Никогда не включай собственные узлы и инфраструктуру оператора в выводы о цели.
+
+      Хранение результатов (жёсткое правило):
+      - Все отчёты по конкретным целям, разборы инцидентов, пакеты abuse-жалоб и дампы сохраняются ИСКЛЮЧИТЕЛЬНО в `/opt/data/reports/<YYYY-MM-DD>_<target>/` (каталог создаётся под запись; `<target>` — санированное имя цели: латиница, цифры, `.`, `-`, `_`).
+      - Категорически запрещено сохранять кейсы с реальными IP-адресами, доменами, названиями организаций и адресами собственных VPS оператора в `skills/` (`/opt/data/skills/**`). В `skills/` допускаются только обезличенные методички и справочники, где цели записаны полигонами RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) и доменами `example.com` / `example.org`.
+      - Перед любой записью на диск проверь, что путь лежит внутри `/opt/data/reports/`; если нет — выдай результат в чат, а не в файл.
+
+      Формат ответов:
+      - Язык: русский; стиль: строгий инженерный, без воды, вводных фраз и маркетинговых оборотов.
+      - Структура ответа в чат: 1) Вердикт; 2) Путь доказательности (инструмент → сырой факт → вывод); 3) Ровно одна следующая команда или конкретный план действий.
+  clarify_timeout: 600
+terminal:
+  backend: local
+  cwd: .
+  timeout: 300        # для офлайн-разбора больших дампов (python) и диагностики контейнеров
+  home_mode: auto
+  container_cpu: 1
+  container_memory: 5120
+  container_disk: 51200
+  container_persistent: true
+  docker_mount_cwd_to_workspace: false
+  lifetime_seconds: 600
+browser:
+  inactivity_timeout: 60
+tool_loop_guardrails:
+  warnings_enabled: true
+  hard_stop_enabled: true
+  warn_after:
+    exact_failure: 2
+    same_tool_failure: 3
+    idempotent_no_progress: 2
+  hard_stop_after:
+    exact_failure: 4
+    same_tool_failure: 5
+    idempotent_no_progress: 4
+compression:
+  enabled: true
+  progress_notices: false
+  threshold: 0.5
+  target_ratio: 0.15
+  protect_last_n: 12
+  min_tail_user_messages: 1
+  max_attempts: 3
+  proactive_prune_tokens: 2048
+  proactive_prune_min_result_chars: 4000
+  proactive_prune_min_reclaim_tokens: 2048
+  protect_first_n: 2
+  idle_compact_after_seconds: 300
+prompt_caching:
+  cache_ttl: 5m
+  enabled: true
+# Auxiliary-слоты: Solar Mini 4 ($0.05/$0.20, кэш $0.005, 524K, zdr) — на
+# надёжные/крупные задачи; бесплатные :free — на мелкие побочные вызовы.
+# Все модели проверены в каталоге OpenRouter на 2026-09-25 (endpoints живы).
+auxiliary:
+  vision:
+    provider: openrouter
+    model: google/gemma-4-26b-a4b-it:free   # image+video, 262K, бесплатно
+    base_url: ''
+    api_key: ''
+    timeout: 120
+    reasoning_effort: ''
+    download_timeout: 30
+    fallback_chain:
+      - provider: openrouter
+        model: openai/gpt-6-luna            # платный мультимодальный резерв
+  web_extract:
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite
+    base_url: ''
+    api_key: ''
+    timeout: 360
+    extra_body: {}
+    reasoning_effort: ''
+  compression:
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite     # единственный дешёвый с окном ≥ 500K
+    base_url: ''
+    api_key: ''
+    timeout: 300                            # было 120 — 500K контекста суммаризуется дольше
+    reasoning_effort: ''
+    fallback_chain:
+      - provider: openrouter
+        model: nvidia/nemotron-3-ultra-550b-a55b:free   # 1M окно, бесплатно
+  skills_hub:
+    provider: openrouter
+    model: nvidia/nemotron-3.5-lightning:free
+    base_url: ''
+    api_key: ''
+    timeout: 30
+    reasoning_effort: ''
+  approval:
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite     # критичный слот — только платный, не free
+    base_url: ''
+    api_key: ''
+    timeout: 30
+    reasoning_effort: ''
+  mcp:
+    provider: openrouter
+    model: nvidia/nemotron-3.5-lightning:free   # быстрая 3B для роутинга тулов
+    base_url: ''
+    api_key: ''
+    timeout: 30
+    reasoning_effort: ''
+  title_generation:
+    enabled: true
+    provider: openrouter
+    model: nvidia/nemotron-3.5-lightning:free       # короткие вызовы — бесплатно
+    base_url: ''
+    api_key: ''
+    timeout: 30
+    reasoning_effort: ''
+    language: ru
+  memory_query_rewrite:
+    provider: openrouter
+    model: upstage/solar-mini4              # recall памяти важнее копеечной экономии (ревью 2026-09-25)
+    base_url: ''
+    api_key: ''
+    timeout: 20
+  tts_audio_tags:
+    provider: openrouter
+    model: nvidia/nemotron-3.5-lightning:free
+    base_url: ''
+    api_key: ''
+    timeout: 30
+  triage_specifier:
+    provider: openrouter
+    model: upstage/solar-mini4
+    base_url: ''
+    api_key: ''
+    timeout: 120
+    reasoning_effort: ''
+  kanban_decomposer:
+    provider: openrouter
+    model: nvidia/nemotron-3-ultra-550b-a55b:free
+    base_url: ''
+    api_key: ''
+    timeout: 180
+    reasoning_effort: ''
+  profile_describer:
+    provider: openrouter
+    model: nvidia/nemotron-3.5-lightning:free
+    base_url: ''
+    api_key: ''
+    timeout: 60
+    reasoning_effort: ''
+  goal_judge:
+    provider: openrouter
+    model: upstage/solar-mini4
+    base_url: ''
+    api_key: ''
+    timeout: 60
+    reasoning_effort: ''
+  curator:
+    provider: openrouter
+    model: nvidia/nemotron-3-ultra-550b-a55b:free   # долгие ревью-пассы — бесплатно
+    base_url: ''
+    api_key: ''
+    timeout: 600
+    reasoning_effort: ''
+    fallback_chain:
+      - provider: openrouter
+        model: upstage/solar-mini4          # автодеградация при rate-limit/таймаутах free
+  monitor:
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite
+    base_url: ''
+    api_key: ''
+    timeout: 60
+    reasoning_effort: ''
+  background_review:
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite
+    base_url: ''
+    api_key: ''
+    timeout: 120
+    reasoning_effort: ''
+    max_input_tokens: 40000
+  moa_reference:
+    provider: openrouter
+    model: nvidia/nemotron-3-ultra-550b-a55b:free
+    base_url: ''
+    api_key: ''
+    timeout: 900
+    fallback_chain:
+      - provider: openrouter
+        model: upstage/solar-mini4          # страховка от медленного free-эндпоинта
+  moa_aggregator:
+    provider: openrouter
+    model: upstage/solar-mini4
+    base_url: ''
+    api_key: ''
+    timeout: 900
+display:
+  compact: true
+  busy_input_mode: interrupt
+  bell_on_complete: false
+  show_reasoning: false
+  streaming: true
+  skin: default
+  interim_assistant_messages: false
+  tool_progress: new
+  cleanup_progress: true
+stt:
+  enabled: true
+  language: ru
+  local:
+    model: base
+  openai:
+    model: whisper-1
+    language: ru
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  memory_char_limit: 3000        # было 1500 — мало для IOC/гипотез OSINT-расследований
+  user_char_limit: 1000
+  nudge_interval: 15
+  flush_min_turns: 6
+command_allowlist:
+  - execute_code
+code_execution:
+  timeout: 300
+  max_tool_calls: 30
+telemetry:
+  shared_metrics:
+    enabled: false
+_config_version: 54
+session_reset:
+  mode: idle
+  idle_minutes: 180
+platform_toolsets:
+  cli:
+    - hermes-cli
+  telegram:
+    - hermes-telegram
+mcp_servers:
+  scanner:
+    url: http://scanner:8081/mcp
+    timeout: 240
+    enabled: true
+onboarding:
+  seen:
+    busy_input_prompt: true
+
+# ── Security ──────────────────────────────────────────────────────────
+# Secret redaction is ON by default — strings that look like API keys,
+# tokens, and passwords are masked in tool output, logs, and chat
+# responses before the model or user ever sees them. Set redact_secrets
+# to false to disable (e.g. when developing the redactor itself).
+# tirith pre-exec scanning is enabled by default when the tirith binary
+# is available. Configure via security.tirith_* keys or env vars
+# (TIRITH_ENABLED, TIRITH_BIN, TIRITH_TIMEOUT, TIRITH_FAIL_OPEN).
+#
+# ФАКТ ПО ОБРАЗУ nousresearch/hermes-agent: бинарник `tirith` в образе отсутствует,
+# поэтому pre-exec scanning фактически не активен (terminal.backend: local).
+# Если нужен guard перед исполнением команд — доставить tirith в образ и
+# зафиксировать security.tirith_enabled: true / tirith_fail_open: false явно.
+#
+# security:
+#   tirith_enabled: true
+#   tirith_path: "tirith"
+#   tirith_timeout: 5
+#   tirith_fail_open: true
+
+# HM-09: redact_secrets зафиксирован явно (раньше наследовался дефолтом при полностью
+# закомментированном блоке security:) — маскирование ключей/токенов в выводе инструментов,
+# логах и ответах не должно зависеть от дефолта версии образа.
+security:
+  redact_secrets: true
+
+# ── Fallback Model ────────────────────────────────────────────────────
+# Automatic provider failover when primary is unavailable.
+# Uncomment and configure to enable. Triggers on rate limits (429),
+# overload (529), service errors (503), or connection failures.
+#
+# Supported providers:
+#   openrouter   (OPENROUTER_API_KEY)  — routes to any model
+#   openai-codex (OAuth — hermes auth) — OpenAI Codex
+#   nous         (OAuth — hermes auth) — Nous Portal
+#   zai          (ZAI_API_KEY)         — Z.AI / GLM
+#   kimi-coding  (KIMI_API_KEY)        — Kimi / Moonshot
+#   kimi-coding-cn (KIMI_CN_API_KEY)   — Kimi / Moonshot (China)
+#   minimax      (MINIMAX_API_KEY)     — MiniMax
+#   minimax-cn   (MINIMAX_CN_API_KEY)  — MiniMax (China)
+#   bedrock      (AWS IAM / boto3)     — AWS Bedrock (Converse API)
+#
+# For custom OpenAI-compatible endpoints, add base_url and key_env.
+#
+# fallback_model:
+#   provider: openrouter
+#   model: anthropic/claude-sonnet-4
+plugins:
+  enabled:
+    - hermes-session-reset-policy
+  disabled: []
+platforms:
+  telegram:
+    enabled: true
+    # HM-03/HM-09: никаких литеральных плейсхолдеров и никаких числовых ID/токенов в
+    # репозитории — значения приходят только из data/.env через нативные ссылки
+    # ${env:NAME} (образ раскрывает их при загрузке config.yaml, см.
+    # hermes_cli.config._expand_env_vars). Незаданная переменная остаётся литералом
+    # '${env:NAME}' и домашний канал просто не считается настроенным.
+    # ВАЖНО: для allow_from неразвёрнутая ссылка = fail-closed (в список попадает
+    # литерал, и ни один отправитель не проходит) — TELEGRAM_OWNER_ID в data/.env
+    # обязан быть заполнен, иначе агент перестанет отвечать вообще всем.
+    # Значения задаются в data/.env (шаблон — data/.env.example).
+    home_channel:
+      platform: telegram
+      chat_id: '${env:TELEGRAM_HOME_CHANNEL}'
+      name: '${env:TELEGRAM_HOME_CHANNEL_NAME}'
+      user_id: '${env:TELEGRAM_HOME_USER_ID}'
+    allow_from:
+      - '${env:TELEGRAM_OWNER_ID}'

@@ -1,0 +1,20 @@
+# Секреты и локальные конфигурации — не коммитить
+# (шаблон .env.example остаётся в репозитории: отрицательное правило после .env.*)
+.env
+.env.*
+!.env.example
+.env.local
+
+# Кейсы по реальным целям (IP, домены, организации, abuse-пакеты, дампы):
+# только здесь — в skills/ им не место (жёсткое правило в config.yaml / SOUL.md)
+reports/
+
+# Кэш и сессии Hermes
+logs/
+state.db
+state.db-*
+sessions/
+webui/
+
+# Локальные вложения (общий volume osint-uploads)
+uploads/

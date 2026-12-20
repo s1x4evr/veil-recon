@@ -1,0 +1,23 @@
+# Ruff profile for the scanner package.
+# Target is the interpreter inside scanner/Dockerfile (ubuntu:24.04 -> CPython 3.12),
+# NOT the host python3 (3.14).
+target-version = "py312"
+line-length = 120
+
+[lint]
+# Deliberately narrow rule set: correctness first. Style/typing churn is out of
+# scope for this stage; widen it later once the baseline is clean.
+select = [
+  "E4",  # imports: wrong import order / unused-import level grouping
+  "E7",  # statement correctness (statement on return line, lambda assignment, ...)
+  "E9",  # fatal syntax errors
+  "F",   # pyflakes: unused names, undefined names, f-string issues
+  "B",   # flake8-bugbear: real bug patterns
+  "PLW1510",  # subprocess.run without check= — 10 known sites, triaged in stage 3B
+]
+
+# Do not silence PLW1510: it is tracked work, not noise.
+ignore = []
+
+[lint.per-file-ignores]
+"tests/*" = ["B017"]  # assertRaises(Exception) is intentional in security-gate tests

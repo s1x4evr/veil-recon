@@ -1,0 +1,86 @@
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "Hermes SearXNG"
+
+server:
+  # SX-01: secret_key намеренно отсутствует — значение подаётся только через
+  # SEARXNG_SECRET (searxng/.env, см. searxng/.env.example). Публичный плейсхолдер
+  # в репозитории подписывал сессии/CSRF известным ключом.
+  bind_address: "0.0.0.0"
+  port: 8080
+  # SX-03: base_url убран — единственный источник истины SEARXNG_BASE_URL в docker-compose.yml
+  # SX-04: limiter оставлен выключенным осознанно: сеть hermes-scanner делается internal: true
+  # (bootstrap-networks.sh), а limiter отдаёт 429 вместо JSON-ответов сканеру.
+  # Ограничение источника — на шлюзе и в квотах сканера (wrappers/quotas.py).
+  limiter: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "ru"
+  formats:
+    - html
+    - json
+
+outgoing:
+  useragent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  request_timeout: 10.0
+  max_request_timeout: 15.0
+  pool_connections: 50
+  pool_maxsize: 10
+  enable_http2: false
+
+engines:
+  - name: bing
+    engine: bing
+    request_interval: 1.5
+    disabled: false
+
+  - name: seznam
+    engine: seznam
+    request_interval: 3.0
+    disabled: false
+
+
+  - name: google cse
+    engine: google_cse
+    disabled: true
+
+  - name: yandex
+    engine: yandex
+    categories: general
+    disabled: true
+
+  - name: yahoo
+    engine: yahoo
+    disabled: true
+
+  - name: duckduckgo
+    engine: duckduckgo
+    disabled: true
+
+  - name: duckduckgo web
+    engine: duckduckgo_web
+    disabled: true
+
+  - name: google
+    engine: google
+    disabled: true
+
+  - name: brave
+    engine: brave
+    disabled: true
+
+  - name: qwant
+    engine: qwant
+    disabled: true
+
+  - name: wikipedia
+    engine: wikipedia
+    disabled: true
+
+  - name: wikidata
+    engine: wikidata
+    disabled: true

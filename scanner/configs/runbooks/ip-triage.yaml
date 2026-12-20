@@ -1,0 +1,57 @@
+name: ip-triage
+version: "1.0"
+description: >
+  Standardized DFIR & Threat Intelligence triage for a suspicious IPv4 host.
+  Starts with zero-cost passive sources (BGPView, Shodan InternetDB, abuse.ch,
+  AbuseIPDB) and escalates to VirusTotal / Censys only when risk signals warrant it.
+
+inputs:
+  ip:
+    type: ipv4
+    required: true
+    example: "198.51.100.10"
+  force_deep:
+    type: boolean
+    default: false
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel"
+  - tool: api_limits
+    require_quota_check: true
+    note: "Inspect remaining daily/monthly credits for virustotal, censys, abuseipdb."
+
+steps:
+  - id: passive_multi_source
+    tool: enrich_ip
+    args:
+      ip: "{{ip}}"
+    note: "Queries Shodan InternetDB, AbuseIPDB, RDAP, abuse.ch, and VT summary."
+
+  - id: reverse_ptr
+    tool: dns
+    args:
+      target: "{{ip}}"
+      record_type: PTR
+
+  - id: cohosted_domains
+    tool: rapiddns
+    args:
+      target: "{{ip}}"
+
+  - id: save_ip_baseline
+    tool: asset_manage
+    args:
+      action: upsert
+      target: "{{ip}}"
+      asset_type: ip
+      ownership: observed
+
+escalation_rules:
+  - condition: "abuse_score >= 25 or c2_family != null or force_deep == true"
+    require_quota_check: true
+    steps:
+      - "Verify virustotal daily remaining > 20 and call virustotal(target=ip, full=false)."
+      - "If open ports exist in Shodan InternetDB and censys monthly remaining > 10, call censys_view(target=ip)."
+  - condition: "clean reputation and no C2 indicators"
+    action: "Conclude triage without spending Censys credits."

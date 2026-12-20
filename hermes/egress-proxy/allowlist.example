@@ -1,0 +1,56 @@
+# hermes-egress-proxy: разрешённые внешние хосты (POSIX extended regex,
+# одна запись на строку; FilterDefaultDeny Yes — всё остальное -> 403 Filtered).
+# После правок перезапустите прокси:
+#   docker compose -f hermes/docker-compose.yml restart hermes-egress-proxy
+
+# ── Базовые (Telegram + OpenRouter / AnyModel) ────────────────────────────────
+^api\.telegram\.org$
+(^|\.)openrouter\.ai$
+(^|\.)anymodel\.org$
+
+# ── Агрегаторы и шлюзы ────────────────────────────────────────────────────────
+# ^ai-gateway\.vercel\.sh$
+# ^api\.router\.com$
+# ^api\.commandcode\.ai$
+# ^api\.kilo\.ai$
+# ^opencode\.ai$
+# ^router\.huggingface\.co$
+
+# ── First-party вендоры ───────────────────────────────────────────────────────
+# ^api\.anthropic\.com$
+# ^api\.openai\.com$
+# ^chatgpt\.com$
+# ^generativelanguage\.googleapis\.com$
+# ^aiplatform\.googleapis\.com$
+# ^api\.x\.ai$
+# ^inference-api\.nousresearch\.com$
+# ^api\.deepseek\.com$
+# ^api\.meta\.ai$
+# ^api\.z\.ai$
+# ^api\.moonshot\.(ai|cn)$
+# ^api\.minimax\.io$
+# ^api\.minimaxi\.com$
+# ^dashscope(-intl)?\.aliyuncs\.com$
+# ^token-plan\.(ap-southeast-1|cn-beijing)\.maas\.aliyuncs\.com$
+# ^coding(-intl)?\.dashscope\.aliyuncs\.com$
+# ^portal\.qwen\.ai$
+# ^api\.xiaomimimo\.com$
+# ^api\.stepfun\.ai$
+# ^api\.upstage\.ai$
+# ^tokenhub\.tencentmaas\.com$
+# ^api\.lkeap\.cloud\.tencent\.com$
+
+# ── Инференс open-source моделей ──────────────────────────────────────────────
+# ^api\.fireworks\.ai$
+# ^api\.deepinfra\.com$
+# ^api\.novita\.ai$
+# ^integrate\.api\.nvidia\.com$
+# ^api\.gmi-serving\.com$
+# ^api\.tokenfactory\.nebius\.com$
+# ^api\.arcee\.ai$
+# ^ollama\.com$
+# ^api\.actual\.inc$
+
+# ── Облачные платформы (AWS Bedrock / Azure AI Foundry) ───────────────────────
+# ^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$
+# ^[a-z0-9-]+\.services\.ai\.azure\.com$

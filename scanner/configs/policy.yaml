@@ -1,0 +1,636 @@
+# SC-11: vpn_required: true обязателен для каждого инструмента с внешним egress: при
+# падении туннеля WARP/amneziaWG запрос иначе уходит напрямую с реальным IP хоста
+# (утечка идентичности оператора + обход egress-политики vpn-gateway).
+# false остаётся только у локальных инструментов: *_status (читают локальные job-
+# файлы), asset_*, graph_* (SQLite-граф фактов), get_runbook, api_limits,
+# exiftool, gitleaks (файловая работа) и
+# vpn_ctl (обращение к vpn-gateway внутри внутренней сети, не внешний egress).
+tools:
+
+  curl:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 262144
+    vpn_required: true
+    risk: low
+
+  network:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  nmap:
+    enabled: true
+    timeout: 30
+    max_timeout: 1800
+    max_output: 262144
+    vpn_required: true
+    risk: medium
+
+  nmap_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 262144
+    vpn_required: false
+    risk: low
+
+  dns:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    max_output: 262144
+    vpn_required: true
+    risk: low
+
+  whois:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    max_output: 262144
+    vpn_required: true
+    risk: low
+
+  subfinder:
+    enabled: true
+    timeout: 120
+    max_timeout: 240
+    soft_timeout: 100
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  subfinder_status:
+    enabled: true
+    timeout: 5
+    max_timeout: 10
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  httpx:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    soft_timeout: 50
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  dnsx:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    soft_timeout: 50
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  crtsh:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    max_output: 524288
+    vpn_required: true
+    risk: low
+    cache_ttl: 21600
+
+  virustotal:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 262144
+    vpn_required: true
+    risk: low
+    cache_ttl: 86400
+
+  browser_fetch:
+    enabled: true
+    timeout: 45
+    max_timeout: 90
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  email_harvest:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 131072
+    vpn_required: true
+    risk: low
+
+  email_breach_check:
+    enabled: true
+    timeout: 15
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  naabu:
+    enabled: true
+    timeout: 300
+    max_timeout: 900
+    soft_timeout: 270
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  naabu_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  service_fingerprint:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  nuclei_audit:
+    enabled: true
+    timeout: 100
+    max_timeout: 300
+    soft_timeout: 90
+    grace_seconds: 10
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  nuclei_status:
+    enabled: true
+    timeout: 100
+    max_timeout: 300
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  shodan_ip:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    cache_ttl: 86400
+
+  shodan_cve:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  shodan_ctl:
+    enabled: true
+    timeout: 35
+    max_timeout: 40
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  bgpview:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  cve_enrich:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  hackertarget_reverse:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  robtex_ip:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  doh_dns:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  api_limits:
+    enabled: true
+    timeout: 5
+    max_timeout: 10
+    max_output: 16384
+    vpn_required: false
+    risk: low
+
+  censys_view:
+    enabled: true
+    timeout: 30
+    max_timeout: 100
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    cache_ttl: 604800
+
+  censys_search:
+    enabled: true
+    timeout: 30
+    max_timeout: 100
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    cache_ttl: 604800
+
+  abuseipdb_check:
+    enabled: true
+    timeout: 10
+    max_timeout: 100
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    cache_ttl: 43200
+
+  usql:
+    enabled: true
+    timeout: 15
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  favicon_hash:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  otx:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    cache_ttl: 43200
+
+  urlscan:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: true
+    risk: low
+    # Batch 14 / PR-1: кэшируется только подкоманда search (24ч);
+    # submit/result намеренно не кэшируются (новая подача скана).
+    cache_ttl: 86400
+
+  rapiddns:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  katana:
+    enabled: true
+    timeout: 20
+    max_timeout: 300
+    soft_timeout: 15
+    grace_seconds: 5
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  theharvester:
+    enabled: true
+    timeout: 120
+    max_timeout: 1000
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  gobuster:
+    enabled: true
+    timeout: 30
+    max_timeout: 600
+    soft_timeout: 25
+    grace_seconds: 5
+    max_output: 524288
+    vpn_required: true
+    risk: medium
+
+  gobuster_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 262144
+    vpn_required: false
+    risk: low
+
+  abuse_ch:
+    enabled: true
+    timeout: 20
+    max_timeout: 400
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  rdap:
+    enabled: true
+    timeout: 20
+    max_timeout: 300
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  enrich_ip:
+    enabled: true
+    timeout: 30
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  enrich_domain:
+    enabled: true
+    timeout: 40
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  enrich_cve:
+    enabled: true
+    timeout: 30
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  html_artifacts:
+    enabled: true
+    timeout: 30
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  web_search:
+    enabled: true
+    timeout: 30
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  jarm:
+    enabled: true
+    timeout: 40
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  bulk_dns:
+    enabled: true
+    timeout: 200
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  bulk_ip:
+    enabled: true
+    timeout: 200
+    max_timeout: 600
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  wafw00f:
+    enabled: true
+    timeout: 45
+    max_timeout: 90
+    max_output: 262144
+    vpn_required: true
+    risk: low
+
+  exiftool:
+    enabled: true
+    timeout: 20
+    max_timeout: 60
+    max_output: 262144
+    vpn_required: false
+    risk: low
+
+  gitleaks:
+    enabled: true
+    timeout: 90
+    max_timeout: 300
+    max_output: 524288
+    vpn_required: false
+    risk: low
+
+  wayback_osint:
+    enabled: true
+    # Batch 13A.4: CDX-цепочка https+collapse -> http+collapse -> http no-collapse
+    # (3 попытки по 35s) + до 5 снимков по 15s — бюджет не меньше 120s.
+    timeout: 120
+    max_timeout: 180
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  # Batch 13A: офлайн-поиск по локальному CSV-индексу Exploit-DB — ноль
+  # внешних запросов, поэтому vpn_required: false и NO_SLOT_TOOLS.
+  exploit_search:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 131072
+    vpn_required: false
+    risk: low
+
+  # Batch 13A: офлайн-триаж дампов .pcap/.pcapng/.cap из /opt/data/uploads.
+  pcap_triage:
+    enabled: true
+    timeout: 60
+    max_timeout: 120
+    max_output: 524288
+    vpn_required: false
+    risk: low
+
+  testssl:
+    enabled: true
+    timeout: 600
+    max_timeout: 900
+    soft_timeout: 570
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: low
+
+  testssl_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 524288
+    vpn_required: false
+    risk: low
+
+  ffuf:
+    enabled: true
+    timeout: 600
+    max_timeout: 900
+    soft_timeout: 570
+    grace_seconds: 10
+    max_output: 524288
+    vpn_required: true
+    risk: medium
+
+  ffuf_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 524288
+    vpn_required: false
+    risk: low
+
+  vpn_ctl:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  speedtest:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: true
+    risk: low
+
+  asset_manage:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  asset_snapshot:
+    enabled: true
+    timeout: 15
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  asset_diff:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_upsert:
+    enabled: true
+    timeout: 15
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_query:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  graph_diff:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  get_runbook:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  # Declarative YAML workflow pipelines (configs/workflows/*.yaml):
+  # list / async launch / per-step progress. Реальные сетевые вызовы внутри
+  # идут через execute_nested и наследуют политику своих инструментов.
+  workflow_list:
+    enabled: true
+    timeout: 10
+    max_timeout: 20
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  workflow_run:
+    enabled: true
+    timeout: 30
+    max_timeout: 60
+    max_output: 65536
+    vpn_required: false
+    risk: low
+
+  workflow_status:
+    enabled: true
+    timeout: 10
+    max_timeout: 30
+    max_output: 262144
+    vpn_required: false
+    risk: low
+
+# Настройки оркестратора workflow-пайплайнов (tools/workflow_engine.py).
+workflows:
+  default_worker_timeout: 600
+  max_worker_timeout: 1200
+  poll_interval_seconds: 4
+  max_concurrent_jobs: 2
+  max_targets: 50

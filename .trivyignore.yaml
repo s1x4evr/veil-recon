@@ -1,0 +1,10 @@
+misconfigurations:
+  - id: DS-0002
+    paths:
+      - "vpn-gateway/Dockerfile"
+      - "scanner/Dockerfile"
+      - "browser/Dockerfile"
+    statement: >-
+      Entrypoint requires root + CAP_NET_ADMIN at startup to configure wg0/iptables
+      or replace default route and /etc/resolv.conf, then drops privileges at runtime
+      (setpriv/blessuser/dnsmasq).

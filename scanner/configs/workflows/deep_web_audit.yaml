@@ -1,0 +1,33 @@
+# Глубокий аудит 1 живого домена: recon + асинхронные testssl (SNI сохраняется —
+# в шаги передаётся ДОМЕН, не голый IP) и nuclei_audit. Раннер сам дожидается
+# завершения async-подзадач через polling testssl_status/nuclei_status.
+version: "1.0"
+name: deep_web_audit
+description: >-
+  Deep audit of a single live domain: parallel httpx+dnsx recon, then
+  asynchronous testssl (domain passed as-is to preserve SNI/IP-pinning) and
+  nuclei_audit passive audit; the runner polls testssl_status/nuclei_status
+  until completion within worker_timeout.
+target_type: domain
+worker_timeout: 1200
+steps:
+  - id: recon
+    parallel: true
+    tasks:
+      - tool: httpx
+        args: ["{target}"]
+        timeout: 60
+      - tool: dnsx
+        args: ["{target}"]
+        timeout: 60
+  - id: deep
+    when: alive
+    parallel: true
+    max_workers: 2
+    tasks:
+      - tool: testssl
+        args: ["{target}"]
+        timeout: 900
+      - tool: nuclei_audit
+        args: ["{target}"]
+        timeout: 300

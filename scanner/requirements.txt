@@ -1,0 +1,22 @@
+# Прямые Python-зависимости контура scanner (SC-18, SC-19).
+# Источник истины: этот файл; Dockerfile ставит его через
+#   pip install --no-cache-dir --requirement /opt/scanner/requirements.txt
+#
+# Версии сняты фактически с рабочего образа scanner-scanner:latest
+# (`/opt/venv/bin/pip list`, 2026-12-01) — это те версии, на которых
+# 51 тест tests/test_security_gates.py проходят зелёными.
+#
+# mcp[cli]      — scanner_mcp/server.py (FastMCP, streamable-http :8081)
+# PyYAML        — wrappers/policy.py, configs/runbooks
+# mmh3          — tools/favicon_hash.py (Shodan-совместимый MurmurHash3)
+# pytest        — tests/test_security_gates.py
+# wafw00f       — tools/wafw00f.py (ставится в venv, симлинк /opt/tools/bin/wafw00f)
+# beautifulsoup4— tools/html_artifacts.py (раньше — только транзитивно от theHarvester)
+# lxml          — парсер html_artifacts (bs4 backend), тоже был транзитивным
+mcp[cli]==1.30.0
+PyYAML==6.0.3
+mmh3==5.3.1
+pytest==9.2.0
+wafw00f==2.4.2
+beautifulsoup4==4.14.3
+lxml==6.1.1

@@ -1,0 +1,209 @@
+name: delta-watch
+version: "1.2"
+description: >
+  Incremental EASM delta monitoring runbook. Collects lightweight perimeter
+  state, computes deterministic delta via SQLite snapshots, and triggers
+  expensive or active scans ONLY on newly discovered or modified assets.
+  Designed for autonomous cron operation: every step is fail-soft, an
+  unhealthy gateway or failed probe degrades the run instead of producing
+  false "delta 0 / clean" conclusions, and alerting is silent when there is
+  nothing new.
+
+inputs:
+  target:
+    type: domain_or_ip
+    required: true
+    example: "example.com"
+  target_type:
+    type: string
+    default: "domain"
+    allowed: ["domain", "ip"]
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel before active probing"
+  - tool: asset_manage
+    args:
+      action: get
+      target: "{{target}}"
+    guard: "Abort if ownership == 'ignored' or lifecycle in ['superseded', 'archived']."
+
+degraded_policy:
+  gateway_unhealthy:
+    - condition: "gateway_status returns healthy: false"
+      action: >
+        Skip all active steps (check_ports, check_http_tls) and do NOT call
+        asset_snapshot from them. Run only passive steps (check_dmarc via
+        DoH, when reachable). If nothing can be probed, end the tick with
+        run status DEGRADED (reason: "gateway_unhealthy") instead of
+        evaluating a delta; a DEGRADED tick must never be reported as
+        "delta 0 / clean".
+  step_failure:
+    - condition: >
+        Any step (subfinder, naabu, httpx, doh_dns) returns status: error,
+        times out on polling, or reports degraded: true.
+      action: >
+        Do NOT call asset_snapshot with an erroneous or empty payload —
+        a failed step is NOT proof of absence. Mark the run degraded: true
+        with failed_step = <step id> and the error reason, skip
+        evaluate_delta conclusions that depend on the failed step, and do
+        not escalate and do not emit "clean"-style alerts from a partial
+        run.
+  empty_result_rule: >
+    An empty result from a step that errored, timed out, or ran degraded
+    means "unknown", never "clean"; only snapshot payloads from steps that
+    completed successfully.
+  negative_answer_rule: >
+    NXDOMAIN/NODATA from doh_dns (dns_status in ["NXDOMAIN", "NODATA"],
+    records: []) is a definitive, trustworthy negative DNS answer — NOT a
+    degradation. The check_dmarc step still completes with status: success
+    and the empty snapshot is stored normally, so subsequent ticks report a
+    true 0 delta while the record stays absent; if a previously existing
+    record is later removed, the snapshot diff surfaces the policy change
+    (policy_weakened/dns_changed) instead of silence.
+
+l3_window:
+  applies_to: check_ports
+  note: >
+    Raw TCP discovery through WARP yields false-open ports; check_ports runs
+    ONLY inside a controlled no-WARP window with mandatory rollback.
+  sequence:
+    - "Capture base_profile: call gateway_status and remember the currently active AmneziaWG profile."
+    - "Inventory: call gateway_profiles and select a profile without WARP (name matching no_WARP / no-warp / l3, warp=off)."
+    - "Switch: gateway_switch(profile=<no_warp_profile>); confirm warp=off (e.g. gateway_check / status output) before probing."
+    - "Probe: run naabu (check_ports) inside the window."
+    - "MANDATORY rollback: gateway_switch back to base_profile regardless of the naabu outcome (success, error, or timeout); verify restoration."
+  no_profile_fallback: >
+    If no no-WARP profile exists, or the switch cannot be confirmed, do NOT
+    run naabu through WARP; skip check_ports and mark the run degraded: true
+    with reason: "no_l3_profile_for_naabu". Record port state as NOT TESTED
+    (unknown != closed).
+
+steps:
+  - id: check_gateway_health
+    tool: gateway_status
+    note: >
+      Gate for active steps: record active profile (base_profile) and
+      tunnel health. healthy: false => skip check_ports and check_http_tls
+      per degraded_policy.gateway_unhealthy; the tick may still complete
+      passively (check_dmarc) or finish as DEGRADED.
+    on_error:
+      action: "Mark run degraded: true (failed_step: check_gateway_health); skip all active steps."
+
+  - id: check_subdomains
+    when: "target_type == 'domain'"
+    tool: subfinder
+    async: true
+    args: ["{{target}}"]
+    poll_with: job_status
+    on_finished:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: subfinder
+        payload: "{{job_id}}"
+    on_error:
+      action: >
+        Do NOT call asset_snapshot; mark run degraded: true with
+        failed_step: check_subdomains.
+
+  - id: check_ports
+    tool: naabu
+    async: true
+    args: ["{{target}}", "quick"]
+    gate: l3_window
+    poll_with: job_status
+    on_finished:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: naabu
+        payload: "{{job_id}}"
+    on_error:
+      action: >
+        Do NOT call asset_snapshot; rollback to base_profile first, then
+        mark run degraded: true with failed_step: check_ports. Port state
+        stays NOT TESTED (unknown != closed).
+
+  - id: check_http_tls
+    tool: httpx
+    args:
+      target: "{{target}}"
+      ports: "80,443,8080,8443"
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "{{target}}"
+        source_tool: httpx
+        payload: "{{result}}"
+    on_error:
+      action: >
+        Do NOT call asset_snapshot; mark run degraded: true with
+        failed_step: check_http_tls.
+
+  - id: check_dmarc
+    when: "target_type == 'domain'"
+    tool: doh_dns
+    args:
+      domain: "_dmarc.{{target}}"
+      record_type: TXT
+    on_success:
+      call: asset_snapshot
+      args:
+        target: "_dmarc.{{target}}"
+        source_tool: doh_dns
+        payload: "{{result}}"
+        asset_type: dns_record
+    on_error:
+      action: >
+        Do NOT call asset_snapshot; mark run degraded: true with
+        failed_step: check_dmarc (passive step — the tick may still
+        finish passively in DEGRADED mode). An NXDOMAIN/NODATA answer is
+        NOT an error: it returns status: success with records: [] and must
+        be snapshotted per degraded_policy.negative_answer_rule.
+
+  - id: evaluate_delta
+    tool: asset_diff
+    args:
+      target: "{{target}}"
+      include_acknowledged: false
+    note: >
+      Skip conclusions drawn from steps that errored, timed out, or were
+      skipped (see degraded_policy); a DEGRADED tick must not yield a
+      "no delta" verdict for the missing dimensions.
+
+escalation_rules:
+  - condition: "event_type == 'port_opened' and severity == 'high'"
+    require_quota_check: true
+    steps:
+      - "Check api_limits before paid calls."
+      - "Run service_fingerprint on opened ports."
+      - "Optionally call censys_view on target IP if monthly Censys quota > 15."
+  - condition: "event_type == 'new_asset' and asset_type != 'dns_record'"
+    steps:
+      - "Run httpx probe on newly discovered subdomain/endpoint."
+      - "Run nuclei_audit (tags: tech,ssl,headers) on new live web endpoint."
+  - condition: "event_type == 'policy_weakened' or event_type == 'tls_changed'"
+    steps:
+      - "Flag immediately for operator alert; do NOT auto-acknowledge high severity events."
+
+cron_alerting_policy:
+  note: >
+    Alerting rules for autonomous (cron) runs. Degraded runs never produce
+    escalation-grade or "clean"-style alerts, and healthy quiet runs never
+    spam the operator channel.
+  rules:
+    - condition: "degraded: false and unacked_high_critical == 0"
+      action: >
+        Silent completion (or a one-line status if the scheduler requires a
+        response); no Telegram message.
+    - condition: "degraded: false and unacked_high_critical > 0"
+      action: >
+        Structured Telegram alert listing the unacked high/critical events;
+        no auto-ack (acknowledgement stays a human decision).
+    - condition: "degraded: true"
+      action: >
+        Short warning that the run was incomplete, naming the degraded
+        reason (failed_step / gateway_unhealthy /
+        no_l3_profile_for_naabu); no false escalation and no "clean"
+        claims.

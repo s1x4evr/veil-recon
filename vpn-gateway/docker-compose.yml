@@ -1,0 +1,94 @@
+services:
+  vpn-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vpn-gateway
+    restart: unless-stopped
+
+    # VG-01: sysctl применяются здесь, а не через `sysctl -w` в entrypoint
+    # (в непривилегированном контейнере /proc/sys смонтирован read-only).
+    # Проверено: docker run --sysctl net.ipv4.ip_forward=1 применяется, значение читается 1.
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.src_valid_mark: "1"
+      # VG-01b: IPv6 ВНУТРИ контейнера должен быть включён (0): профили AmneziaWG содержат
+      # AllowedIPs ::/0, а awg-quick (форк без have_ipv6-гарда upstream wg-quick) при
+      # disable_ipv6=1 падает на `ip -6 route add ::/0 dev wg0` («IPv6 is disabled on
+      # nexthop device») и сносит wg0. Наружу IPv6 не течёт: docker-сети только IPv4,
+      # у контейнера нет IPv6-адресов и маршрутов, kill-switch — IPv4 iptables.
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+    # VG-07: эскалация привилегий entrypoint не требуется (dnsmasq только роняет uid)
+    security_opt:
+      - no-new-privileges:true
+
+    devices:
+      - /dev/net/tun:/dev/net/tun
+
+    # VG-08: деградация шлюза останавливает весь контур — лимиты обязательны
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    environment:
+      - VPN_API_PORT=8085
+      # VG-03: fail-closed — без токена стек не поднимается
+      - VPN_API_TOKEN=${VPN_API_TOKEN:?VPN_API_TOKEN is required (see vpn-gateway/.env.example)}
+      # VG-02: апстримы dnsmasq работают только через поднявшийся туннель wg0
+      - VPN_DNS_UPSTREAMS=1.1.1.1,9.9.9.9
+      - VPN_MTU=1280
+      - VPN_CHECK_INTERVAL=5
+      - VPN_FAIL_THRESHOLD=2
+      # VG-12: стартовый профиль задаёт оператор в vpn-gateway/.env (VPN_DEFAULT_PROFILE=…);
+      # в compose имя не зафиксировано. Пустое значение = демон берёт сохранённый
+      # state.active_profile, иначе profiles[0] (см. app/vpn_daemon.py).
+      - VPN_DEFAULT_PROFILE=${VPN_DEFAULT_PROFILE:-}
+      - VPN_PROFILES_DIR=/etc/amnezia/profiles
+      - VPN_STATE_FILE=/var/lib/amnezia/state.json
+      # VG-09/VG-14: probe-параметры задаются здесь, код читает их из env
+      - VPN_PROBE_TIMEOUT=2.5
+      - VPN_PROBE_URLS=https://1.1.1.1/cdn-cgi/trace,https://ifconfig.me/ip,https://api.ipify.org
+      - VPN_TLS_VERIFY=1
+      # VG-05: явные роли интерфейсов вместо вывода из «маршрута по умолчанию»
+      - VPN_INTERNAL_SUBNET=172.30.0.0/24
+      - VPN_EGRESS_SUBNET=172.31.0.0/24
+      - VPN_GATEWAY_IP=172.30.0.2
+      # X-04: статические имена контура для dnsmasq
+      - VPN_SERVICE_HOSTS=scanner=172.30.0.3,searxng=172.30.0.4,browser=172.30.0.10
+    volumes:
+      # Профили монтируются строго Read-Only
+      - ./data/profiles:/etc/amnezia/profiles:ro
+      # Персистентное состояние хранится в именованном Docker-томе (без конфликтов прав на хосте)
+      - vpn-gateway-state:/var/lib/amnezia
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.2
+      vpn-egress:
+        ipv4_address: 172.31.0.2
+
+volumes:
+  vpn-gateway-state:
+
+# X-01/X-06: сети создаёт bootstrap-networks.sh (internal-флаги задаются там)
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+  vpn-egress:
+    external: true
+    name: vpn-gate_vpn-egress

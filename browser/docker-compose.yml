@@ -1,0 +1,57 @@
+services:
+  browser:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: browser
+    restart: unless-stopped
+    dns:
+      - 172.30.0.2
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+    # BR-05: NNP включён (в scanner/searxng он есть, здесь его не было).
+    # USER root в Dockerfile сохранён осознанно: root + CAP_NET_ADMIN нужны в entrypoint.sh
+    # для `ip route replace`; привилегии сбрасывает setpriv (blessuser uid=999) перед запуском node.
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "512mb"
+    mem_limit: 1280m
+    cpus: 1.5
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      # BR-03: образ Browserless v2 подсказывает новые имена переменных
+      - CONCURRENT=2
+      - QUEUED=5
+      - TIMEOUT=30000
+      # BR-04: осознанно оставлено false — аудит TLS-цепочек цели делает сканер
+      # (httpx/nmap), браузер должен доставлять ответ даже с самоподписанным сертификатом.
+      # Факт «TLS не проверялся» фиксируется в результате инструмента.
+      - REJECT_UNAUTHORIZED=false
+      - ENABLE_DEBUGGER=false
+      # BR-01/BR-02: DEFAULT_LAUNCH_ARGS, DEFAULT_BLOCK_ADS, DEFAULT_STEALTH удалены —
+      # образ v2 их игнорирует («Environment variable of DEFAULT_LAUNCH_ARGS is deprecated
+      # and ignored»). Реальные аргумы Chromium и blockAds/stealth передаются в payload
+      # запроса из scanner/tools/browser.py (?launch={...}).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/json/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.10
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal

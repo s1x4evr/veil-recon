@@ -1,0 +1,91 @@
+name: quick-triage
+version: "1.0"
+description: >
+  Fast zero-risk passive triage of a single asset (domain, subdomain or IP).
+  Strictly WARP-bound: no active L3 probing, no port scans, no paid-API calls
+  by default. Intended for fast hygiene snapshots and first-response triage
+  where quota burn and noise must stay minimal.
+
+inputs:
+  target:
+    type: domain_or_ip
+    required: true
+    example: "example.com"
+  target_type:
+    type: string
+    default: "domain"
+    allowed: ["domain", "ip"]
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel (exit_ip present)"
+    note: "All steps in this runbook are strictly WARP-bound; a healthy WARP tunnel is the only egress requirement."
+  - tool: api_limits
+    require_quota_check: true
+    note: "Confirm remaining quotas even for passive steps; do not escalate to paid sources without an explicit operator decision."
+
+constraints:
+  warp_only: true
+  active_l3_probing: forbidden
+  port_scans: forbidden
+  paid_apis_by_default: forbidden
+
+steps:
+  - id: resolve_and_classify
+    tool: dns
+    args:
+      target: "{{target}}"
+      record_type: A
+    note: "Cheap resolution pass; feeds the passive enrichment steps below."
+
+  - id: passive_enrichment
+    tool: enrich_ip
+    when: "target_type == 'ip'"
+    args:
+      ip: "{{target}}"
+    note: "Fact sources: rdap, shodan_ip, abuseipdb, abuse_ch, virustotal. Paid sources burn quotas — check api_limits first, escalate per escalation_rules."
+
+  - id: passive_enrichment_domain
+    tool: enrich_domain
+    when: "target_type == 'domain'"
+    args:
+      domain: "{{target}}"
+    note: "Passive domain aggregation without burning provider credits."
+
+  - id: subdomain_sweep
+    when: "target_type == 'domain'"
+    tool: bulk_dns
+    args:
+      domains: "{{discovered_or_seed_hosts}}"
+    note: "Bulk passive DNS over known/seed hosts (bulk_dns takes domains=[...]); separates live names from NXDOMAIN without touching them over L3."
+
+  - id: web_probe
+    tool: httpx
+    args:
+      target: "{{target}}"
+      ports: "80,443"
+    note: "HTTP(S)-only probe through the WARP tunnel; no raw TCP, no service grabbing."
+
+  - id: render_snapshot
+    tool: browser_fetch
+    args:
+      url: "https://{{target}}"
+    note: "Headless DOM/anti-bot snapshot for the landing page (text mode, no screenshot artifact)."
+
+  - id: save_baseline
+    tool: asset_manage
+    args:
+      action: upsert
+      target: "{{target}}"
+      asset_type: domain
+      ownership: observed
+    note: "Register the asset so later delta-watch runs can diff against this snapshot."
+
+escalation_rules:
+  - condition: "operator explicitly requests deeper triage"
+    action: "Switch to the 'ip-triage' or 'domain-baseline' runbook; do NOT add active L3 steps to this runbook."
+  - condition: "high-risk signals found in passive sources (malware family, active C2)"
+    require_quota_check: true
+    steps:
+      - "Check api_limits, then consult virustotal/shodan_ip per ip-triage escalation rules."
+      - "Never auto-escalate to naabu/nmap: active probing requires the 'perimeter' or 'deep-dfir' runbook and operator consent."

@@ -1,0 +1,34 @@
+# Быстрый триаж 1 домена: DNS+HTTP-разведка, затем обогащение, если цель живая.
+# Контракт раннера: tools/workflow_engine.py (execute_nested, when-условия,
+# degraded-отчётность). worker_timeout — общий бюджет воркфлоу в секундах.
+version: "1.0"
+name: domain_triage
+description: >-
+  Fast triage of a single domain: parallel dnsx+httpx recon, then
+  enrich_domain/wafw00f/html_artifacts when the target answers HTTP or
+  resolves to public IPs.
+target_type: domain
+worker_timeout: 300
+steps:
+  - id: recon
+    parallel: true
+    tasks:
+      - tool: dnsx
+        args: ["{target}"]
+        timeout: 60
+      - tool: httpx
+        args: ["{target}"]
+        timeout: 60
+  - id: enrich
+    when: alive
+    parallel: true
+    tasks:
+      - tool: enrich_domain
+        args: ["{target}"]
+        timeout: 40
+      - tool: wafw00f
+        args: ["https://{target}"]
+        timeout: 45
+      - tool: html_artifacts
+        args: ["https://{target}"]
+        timeout: 30

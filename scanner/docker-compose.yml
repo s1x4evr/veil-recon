@@ -1,0 +1,137 @@
+services:
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: scanner
+
+    restart: unless-stopped
+
+    mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    dns:
+      - 172.30.0.2
+
+    environment:
+      SCANNER_DATA_DIR: /opt/data/scanner
+
+      # SC-12: REST API (:8080) нужен ТОЛЬКО внутри контейнера — FastMCP ходит в него
+      # по http://127.0.0.1:8080 (см. scanner_mcp/server.py: SCANNER_API_URL).
+      # 0.0.0.0 открывал бы /execute без аутентификации всему vpn-gate_vpn-internal
+      # (vpn-gateway .2, searxng .4, browser .10). MCP (:8081) остаётся наружу.
+      SCANNER_API_HOST: "127.0.0.1"
+      SCANNER_API_PORT: "8080"
+      SCANNER_API_URL: "http://127.0.0.1:8080"
+
+      # P0.2: MCP (:8081) биндится только на адрес в подсети сети
+      # hermes-scanner (172.18.0.0/16), а не на 0.0.0.0: vpn-internal
+      # (172.30.0.0/24, browser/searxng) MCP-порт видеть не должен.
+      # auto = авто-резолв в start-scanner.sh (scanner_mcp/hosting.py);
+      # ipv4_address намеренно НЕ задаётся — compose отказался бы стартовать,
+      # если сеть hermes-scanner когда-нибудь создана без явного --subnet.
+      SCANNER_MCP_HOST: "${SCANNER_MCP_HOST:-auto}"
+      SCANNER_MCP_BIND_SUBNET: "${SCANNER_MCP_BIND_SUBNET:-172.18.0.0/16}"
+      SCANNER_MCP_PORT: "8081"
+
+      # Synchronous HTTP client timeout for short API calls.
+      # Long-running scans (subfinder, naabu, nmap, gobuster, ffuf, nuclei_audit)
+      # run in detached workers and are polled via *_status tools.
+      SCANNER_API_TIMEOUT: "40"
+
+      # VPN Gateway & Routing Guard
+      VPN_GATEWAY: "172.30.0.2"
+      VPN_GATEWAY_URL: "http://172.30.0.2:8085"
+      # SC-10: общий секрет с vpn-gateway. Fail-closed: без VPN_API_TOKEN compose
+      # не поднимается (та же семантика, что в vpn-gateway/docker-compose.yml).
+      # Пустая строка раньше ломала все gateway_* ещё до обращения к шлюзу
+      # (tools/vpn_ctl.py требует непустой токен).
+      VPN_API_TOKEN: "${VPN_API_TOKEN:?VPN_API_TOKEN is required (see scanner/.env.example)}"
+
+      # External Threat Intelligence API Keys
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      CENSYS_API_TOKEN: "${CENSYS_API_TOKEN:-}"
+      ABUSEIPDB_API_KEY: "${ABUSEIPDB_API_KEY:-}"
+      OTX_API_KEY: "${OTX_API_KEY:-}"
+      URLSCAN_API_KEY: "${URLSCAN_API_KEY:-}"
+      ABUSE_CH_API_KEY: "${ABUSE_CH_API_KEY:-}"
+
+      # SC-26: адреса сервисов контура вместо хардкода в tools/*.py.
+      # Значения по умолчанию совпадают с фактическими endpoint'ами (searxng:8080,
+      # browser:3000 в vpn-gate_vpn-internal), поэтому переопределение не обязательно.
+      SEARXNG_URL: "${SEARXNG_URL:-http://searxng:8080/search}"
+      BROWSER_API_URL: "${BROWSER_API_URL:-http://browser:3000}"
+
+    cap_drop:
+      - ALL
+
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - NET_RAW
+      # SC-08: ambient CAP_NET_RAW НЕ делает nmap привилегированным — nmap проверяет
+      # euid==0, поэтому raw-профили (-sS/-sN/-sF/-sX/-O) под uid 1001 недоступны.
+      # NET_RAW оставлен: он нужен для `-p cy/ping`-замеров и не даёт euid=0.
+      # Решение по непроверяемым профилям — Batch 3 (отдельный привилегированный
+      # worker либо вывод профилей из каталога инструментов).
+      # CHOWN нужен start-scanner.sh: каталоги /opt/data/scanner/{jobs,locks,logs,
+      # emails,repos} создаются от root и передаются uid 1001 (SC-08/HM-05).
+      - CHOWN
+
+    security_opt:
+      - no-new-privileges:true
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+
+    volumes:
+      - ./data:/opt/data
+      # HM-05: общий каталог обмена hermes <-> scanner. Тот же external volume
+      # `osint-uploads` (создаётся bootstrap-networks.sh с правами 1777), что и у
+      # hermes. exiftool/gitleaks в сканере видят только пути внутри него
+      # (allowlist в wrappers/validation.py).
+      - osint-uploads:/opt/data/uploads
+
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.3
+
+      hermes-scanner:
+        aliases:
+          - scanner-api
+
+      # Batch 12: выделенная internal-сеть для web_search-бэкенда. searxng
+      # исключён из hermes-scanner; scanner достукивается до него по-прежнему
+      # по имени searxng:8080 (alias на scanner-searxng), а SEARXNG_URL
+      # менять не нужно.
+      scanner-searxng:
+
+    ports: []
+
+# X-01/X-06: сети и volume создаёт bootstrap-networks.sh (external, идемпотентно).
+volumes:
+  osint-uploads:
+    external: true
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+
+  hermes-scanner:
+    external: true
+    name: hermes-scanner
+
+  # Batch 12: internal-сеть «scanner <-> searxng».
+  # Создаётся bootstrap-networks.sh (external: true, --internal).
+  scanner-searxng:
+    external: true
+    name: scanner-searxng

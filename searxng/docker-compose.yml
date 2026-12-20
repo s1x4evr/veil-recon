@@ -1,0 +1,78 @@
+services:
+  searxng:
+    image: docker.io/searxng/searxng@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0
+    container_name: searxng
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/start-searxng.sh"]
+
+    dns:
+      - 172.30.0.2
+
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+
+    environment:
+      - SEARXNG_BASE_URL=http://searxng:8080/
+      # SX-01: секрет подписи сессий/CSRF только из env (в settings.yml его быть не должно)
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?SEARXNG_SECRET is required (see searxng/.env.example)}
+      # SX-02: образ запускает Granian, uwsgi в образе отсутствует —
+      # UWSGI_WORKERS/UWSGI_THREADS были мёртвыми переменными
+      - GRANIAN_WORKERS=4
+      - GRANIAN_THREADS=4
+
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    volumes:
+      - ./searxng:/etc/searxng:rw
+      - ./start-searxng.sh:/start-searxng.sh:ro
+
+    networks:
+      vpn-internal:
+        ipv4_address: 172.30.0.4
+      # Batch 12: searxng ИСКЛЮЧЁН из hermes-scanner — hermes больше не может
+      # звать searxng:8080 напрямую в обход scanner (`web_search` MCP).
+      # Отдельная internal-сеть scanner-searxng: scanner (web_search) по-прежнему
+      # резолвит searxng по имени через alias, но только со стороны scanner.
+      scanner-searxng:
+        aliases:
+          - searxng
+          - searxng-api
+
+    ports: []
+
+networks:
+  vpn-internal:
+    external: true
+    name: vpn-gate_vpn-internal
+
+  # Batch 12: internal-сеть «scanner <-> searxng» вместо совместного
+  # hermes-scanner. Создаётся bootstrap-networks.sh (external: true, --internal).
+  scanner-searxng:
+    external: true
+    name: scanner-searxng

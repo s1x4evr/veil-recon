@@ -1,0 +1,14 @@
+.env
+*.db-wal
+*.db-shm
+__pycache__/
+.pytest_cache/
+*.pyc
+**/data/profiles/*.conf
+
+# рантайм-состояние контейнера scanner (jobs/locks/logs/quotas) — не коммитится
+scanner/data/
+
+# runtime audit log of the executor - not committed
+scanner/logs/
+hermes/egress-proxy/allowlist

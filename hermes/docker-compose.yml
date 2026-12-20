@@ -1,0 +1,162 @@
+services:
+  hermes:
+    image: nousresearch/hermes-agent@sha256:23c880e74ba785f7a6a39455a712bf2a1d4c798d63aa29034919a1464383c68f
+    container_name: hermes
+    restart: unless-stopped
+
+    environment:
+      HERMES_UID: "10000"
+      HERMES_GID: "10000"
+
+      # Batch 12 (Network Containment): весь внешний трафик агента — только через
+      # sidecar hermes-egress-proxy (tinyproxy с allowlist доменов). Контейнер
+      # hermes подключён лишь к internal-сетям, прямого egress/DNS у него нет.
+      # NO_PROXY — обход прокси для scanner MCP (hermes-scanner, internal).
+      HTTP_PROXY: "http://hermes-egress-proxy:3128"
+      HTTPS_PROXY: "http://hermes-egress-proxy:3128"
+      http_proxy: "http://hermes-egress-proxy:3128"
+      https_proxy: "http://hermes-egress-proxy:3128"
+      NO_PROXY: "scanner,scanner-api,localhost,127.0.0.1"
+      no_proxy: "scanner,scanner-api,localhost,127.0.0.1"
+      # HF Hub не должен пытаться качать модели/датасеты напрямую в обход прокси.
+      HF_HUB_OFFLINE: "1"
+
+    # HM-02: файл обязателен — без него `docker compose config` падает, а агент
+    # стартует без ключей провайдеров. Шаблон: ./data/.env.example
+    env_file:
+      - ./data/.env
+
+    # HM-08: минимальный профиль возможностей. Образ стартует от root и в s6-overlay
+    # stage2-hook.sh делает UID/GID-ремап (usermod/groupmod) и chown /opt/data,
+    # поэтому полный cap_drop: ALL ломает загрузку — оставлен только необходимый набор.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - FOWNER
+      - DAC_OVERRIDE
+
+    security_opt:
+      - no-new-privileges:true
+
+    # HM-08: образ 4.66 GB с полным доступом к терминалу — лимиты обязательны,
+    # иначе один агент съезжает узел целиком (на хосте живут ещё 4 контейнера).
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # HM-08: `hermes gateway status` возвращает rc=0 и когда gateway не запущен (проверено
+    # в образе), поэтому healthcheck проверяет процесс демона. Паттерн в скобках — чтобы
+    # pgrep не находил собственную командную строку healthcheck'а (наивный 'gateway run'
+    # совпадал ещё и с rc.init, и с самим sh -c → вечно «healthy»; проверено в контейнере).
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'hermes_cl[i].main' > /dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    volumes:
+      - ./data:/opt/data
+      # HM-05: общий каталог обмена Hermes <-> scanner. Один именованный external volume
+      # (создаётся bootstrap-networks.sh) монтируется в /opt/data/uploads у Hermes и у
+      # scanner — только пути внутри него видны инструментам exiftool/gitleaks в сканере.
+      - osint-uploads:/opt/data/uploads
+
+    command:
+      - gateway
+      - run
+
+    # Batch 12: прокси должен быть поднят до агента, иначе первый же внешний
+    # вызов (LLM-API) упадёт на connect к несуществующему endpoint'у.
+    depends_on:
+      - hermes-egress-proxy
+
+    networks:
+      # Batch 12: hermes НЕ подключён ни к одной не-internal сети. Прямой egress
+      # закрыт (бывшее исключение HM-07 про hermes_default отменено): наружу —
+      # только через hermes-egress-proxy:3128 (allowlist + CONNECT 443 only),
+      # к scanner — по hermes-scanner (internal, gw_priority: 0 → шлюз 172.30.0.2).
+      hermes-egress:
+        gw_priority: 0
+      hermes-scanner:
+        gw_priority: 0
+
+  # ── Batch 12: sidecar egress-прокси с allowlist доменов ────────────────────
+  # Единственный выход hermes в интернет. На хост не публикуется (ports: []),
+  # доступен только из internal-сети hermes-egress по имени hermes-egress-proxy:3128.
+  hermes-egress-proxy:
+    build:
+      context: ./egress-proxy
+    image: hermes-egress-proxy:local
+    container_name: hermes-egress-proxy
+    restart: unless-stopped
+    user: tinyproxy
+
+    # Хост-овой выход в интернет получает через compose-управляемый bridge
+    # egress-uplink (NAT хоста). На internal-сети hermes-egress у прокси
+    # дефолтного маршрута нет — именно так hermes остаётся изолирован.
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run/tinyproxy:rw,noexec,nosuid,size=8m
+    volumes:
+      - ./egress-proxy/allowlist:/etc/tinyproxy/allowlist:ro
+
+    mem_limit: 64m
+    cpus: 0.5
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x tinyproxy > /dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+    ports: []
+
+    networks:
+      hermes-egress:
+        gw_priority: 0
+      egress-uplink:
+        gw_priority: 100
+
+volumes:
+  osint-uploads:
+    external: true
+
+networks:
+  hermes-scanner:
+    external: true
+    name: hermes-scanner
+
+  # Batch 12: internal-сеть «hermes <-> hermes-egress-proxy».
+  # Создаётся bootstrap-networks.sh (external: true, --internal).
+  hermes-egress:
+    external: true
+    name: hermes-egress
+
+  # Batch 12: НЕ external — compose-управляемый bridge для uplink'а прокси
+  # в интернет (обычный NAT). Сам hermes к ней не подключён.
+  egress-uplink:
+    driver: bridge

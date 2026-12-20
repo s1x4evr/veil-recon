@@ -1,0 +1,13 @@
+# Секреты и локальные конфигурации — не коммитить
+.env
+.env.local
+
+# Кэш и сессии Hermes
+logs/
+state.db
+state.db-*
+sessions/
+webui/
+
+# Локальные вложения (общий volume osint-uploads)
+data/uploads/

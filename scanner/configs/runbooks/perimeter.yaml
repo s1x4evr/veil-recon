@@ -1,0 +1,149 @@
+name: perimeter
+version: "1.0"
+description: >
+  External perimeter audit for an operator-authorized scope. Passive collection
+  runs strictly through WARP; a controlled no-WARP window (operator-confirmed
+  via CNF token) is opened for L3 port discovery, then immediately closed with
+  a mandatory rollback to the base WARP profile. Ends with safe-tag nuclei,
+  WAF fingerprinting and a TLS audit by hostname.
+
+inputs:
+  target:
+    type: domain
+    required: true
+    example: "example.com"
+  scan_profile:
+    type: string
+    default: "standard"
+    note: "naabu profile; anything beyond 'standard'/'quick' requires a separate operator decision."
+
+preconditions:
+  - tool: gateway_status
+    expect: "healthy active tunnel (exit_ip present)"
+  - tool: gateway_profiles
+    note: "Identify the no-WARP profile (warp=off) and the base WARP profile from the live inventory; never hardcode profile names."
+  - tool: api_limits
+    note: "Check quotas before any paid enrichment referenced by escalation_rules."
+
+phases:
+  passive_warp_only:
+    warp_required: true
+    steps:
+      - id: register_asset
+        tool: asset_manage
+        args:
+          action: upsert
+          target: "{{target}}"
+          asset_type: domain
+          ownership: verified
+          lifecycle: active
+
+      - id: passive_enrichment
+        tool: enrich_domain
+        args:
+          domain: "{{target}}"
+
+      - id: subdomain_enum
+        tool: subfinder
+        async: true
+        args: ["{{target}}"]
+        poll_with: subfinder_status
+        on_finished:
+          call: asset_snapshot
+          args:
+            target: "{{target}}"
+            source_tool: subfinder
+            payload: "{{job_id}}"
+
+      - id: web_probe
+        tool: httpx
+        args:
+          target: "{{target}}"
+          ports: "80,443,8080,8443"
+        on_success:
+          call: asset_snapshot
+          args:
+            target: "{{target}}"
+            source_tool: httpx
+            payload: "{{result}}"
+
+      - id: waf_fingerprint
+        tool: wafw00f
+        args:
+          url: "https://{{target}}"
+        note: "Identify the WAF before any further web checks; WAF-covered targets keep probes at hostname level."
+
+  active_no_warp_window:
+    warp_required: false
+    gate:
+      confirmation: required
+      token_prefix: "CNF-"
+      note: >
+        Opening the no-WARP window changes the egress profile (gateway_switch),
+        which itself is CNF-gated. Only profiles from gateway_profiles() are
+        allowed; verify the clean L3 channel with gateway_check() + speedtest()
+        and abort on tunnel degradation.
+    steps:
+      - id: port_discovery
+        tool: naabu
+        async: true
+        args: ["{{target}}", "{{scan_profile}}"]
+        poll_with: naabu_status
+        note: "Raw TCP discovery; results are meaningless through WARP (false-open ports)."
+
+      - id: service_fingerprint
+        tool: service_fingerprint
+        args:
+          host: "{{target}}"
+          ports: "{{open_ports}}"
+        note: "Banner/version grab on discovered ports only; >20 open ports — trim to the critical subset."
+
+      - id: nmap_quick
+        tool: nmap
+        args:
+          profile: "quick"
+          target: "{{target}}"
+        note: "'quick' profile is non-aggressive and does not need CNF; aggressive profiles stay out of this runbook."
+        poll_with: nmap_status
+
+      - id: rollback_warp
+        tool: gateway_switch
+        note: >
+          MANDATORY rollback to the base WARP profile before any further steps;
+          confirm restoration via gateway_check() + speedtest() and record the
+          profile chain in the report.
+
+  post_audit:
+    warp_required: true
+    steps:
+      - id: tls_audit
+        tool: testssl
+        args:
+          target: "{{target}}"
+          port: 443
+        note: "Always by hostname (SNI); never against the raw IP."
+        poll_with: testssl_status
+
+      - id: safe_vuln_scan
+        tool: nuclei_audit
+        args: ["https://{{target}}", "tech,ssl,headers,misconfig,exposure"]
+        note: "Only non-intrusive/safe tags; exploit-type templates require a separate explicit mandate."
+        poll_with: nuclei_status
+
+      - id: save_perimeter_baseline
+        tool: asset_snapshot
+        args:
+          target: "{{target}}"
+          source_tool: perimeter-audit
+          payload: "{{collected_findings}}"
+
+escalation_rules:
+  - condition: "WAF detected in front of the target"
+    action: "Keep all web checks at hostname level (SNI); do not attempt origin-IP bypassing without a separate mandate."
+  - condition: "high-severity exposure findings (nuclei exposure/misconfig)"
+    require_quota_check: true
+    steps:
+      - "Check api_limits, then enrich with enrich_cve/shodan_cve for the specific finding."
+      - "Report to the operator immediately; do not auto-remediate or re-scan aggressively."
+  - condition: "no-WARP window failed to open or degraded mid-scan"
+    action: "Abort active steps, rollback to the base WARP profile, and report the window as NOT TESTED (empty ≠ clean)."

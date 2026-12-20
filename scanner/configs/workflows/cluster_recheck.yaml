@@ -1,0 +1,37 @@
+# Пакетный речек списка доменов/IP (до 50 целей): отсев мёртвых через httpx,
+# DNS по живым доменам, извлечение уникальных публичных IP и их триаж.
+version: "1.0"
+name: cluster_recheck
+description: >-
+  Batch recheck of a domain/IP list (max 50 targets): httpx probes to drop
+  dead hosts, dnsx over live domains to extract unique public IPs, then
+  bulk_ip triage of those IPs.
+target_type: target_list
+worker_timeout: 600
+steps:
+  - id: probe
+    each: targets
+    parallel: true
+    max_workers: 10
+    tasks:
+      - tool: httpx
+        args: ["{item}"]
+        timeout: 60
+  - id: dns_pass
+    when: has_live_domains
+    each: live_domains
+    parallel: true
+    max_workers: 8
+    tasks:
+      - tool: dnsx
+        args: ["{item}"]
+        timeout: 60
+  - id: ip_triage
+    when: has_ips
+    each: unique_ips
+    parallel: true
+    max_workers: 10
+    tasks:
+      - tool: bulk_ip
+        args: ["{item}"]
+        timeout: 30
