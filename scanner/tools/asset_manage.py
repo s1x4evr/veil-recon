@@ -21,7 +21,9 @@ from wrappers.validation import ValidationError
 from storage.fact_graph import maintain_graph
 
 VALID_ACTIONS = {"upsert", "get", "list", "set_ownership", "set_lifecycle", "ack", "maintain", "export", "health"}
-VALID_EXPORT_FORMATS = {"markdown", "json"}
+# PR-12: html/xlsx — standalone-файлы (wrappers/exporters.py, stdlib-only);
+# markdown/json — прежнее поведение без изменений.
+VALID_EXPORT_FORMATS = {"markdown", "json", "html", "xlsx"}
 
 # Batch 17 / PR-6: строгие per-action whitelist'ы ключей opts. Раньше их имели
 # только export/maintain; для остальных действий опечатка в ключе (например,
