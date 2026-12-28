@@ -106,8 +106,12 @@ def _clamp_limit(value: Any, lo: int, hi: int, default: int) -> int:
     return max(lo, min(number, hi))
 
 
-def collect_graph_subgraph(target: str, limit: int = 200, db_path: Path | None = None) -> dict:
-    """Узлы и рёбра fact_graph.db, связанные с ``target`` (точное совпадение или подстрока + соседи).
+def collect_graph_subgraph(target: str, limit: int = 200, depth: int = 2, db_path: Path | None = None) -> dict:
+    """Узлы и рёбра fact_graph.db вокруг ``target`` (точное совпадение или подстрока).
+
+    PR-12 polish: обход на ``depth`` хохов (по умолчанию 2) — после 1-го хопа
+    (seed → сосед) собираются и рёбра 2-го хопа (например ``domain → ip → port``),
+    с дедупликацией по relation_id / id узла и соблюдением ``limit``.
 
     Строго best-effort: недоступная/повреждённая БД → ``{"nodes": [], "edges": [], "error": ...}``.
     """
@@ -136,35 +140,47 @@ def collect_graph_subgraph(target: str, limit: int = 200, db_path: Path | None =
         if not node_ids:
             return result
 
-        # Все запросы строго параметризованы (только ?-плейсхолдеры):
-        # рёбра собираются по одному seed-узлу за вызов, дедуп по relation_id.
+        # Все запросы строго параметризованы (только ?-плейсхолдеры): рёбра
+        # собираются по одному узлу за вызов, дедуп по relation_id / id узла.
+        # BFS по хопам: hop 1 — соседи seed'а, hop 2 — соседи соседей
+        # (domain → ip → port); глубина ограничена depth, выборка — limit.
         edges: list[dict] = []
         seen_edges: set[int] = set()
-        neighbor_ids: set[int] = set()
-        for node_id in sorted(node_ids):
-            if len(edges) >= limit:
+        frontier: set[int] = set(node_ids)
+        # visited — узлы, попавшие в выборку; frontier — узлы текущего хопа,
+        # рёбра которых ещё не опрошены (не путать: соседи, добавленные на
+        # этом хопе, формируют следующий frontier — именно так работает hop 2).
+        visited: set[int] = set(node_ids)
+        max_depth = _clamp_limit(depth, 1, 3, 2)
+
+        for _hop in range(max_depth):
+            if not frontier or len(edges) >= limit:
                 break
-            edge_rows = conn.execute(
-                "SELECT r.id AS relation_id, r.rel_type, r.source_tool, r.confidence, "
-                "r.first_seen, r.last_seen, r.seen_count, "
-                "r.src_id, r.dst_id, "
-                "s.kind AS src_kind, s.value AS src_value, "
-                "d.kind AS dst_kind, d.value AS dst_value "
-                "FROM relations r "
-                "JOIN entities s ON s.id = r.src_id "
-                "JOIN entities d ON d.id = r.dst_id "
-                "WHERE r.src_id = ? OR r.dst_id = ? ORDER BY r.id",
-                (node_id, node_id),
-            ).fetchall()
-            for row in edge_rows:
+            hop_edges: list[sqlite3.Row] = []
+            for node_id in sorted(frontier):
+                if len(edges) >= limit:
+                    break
+                hop_edges.extend(
+                    conn.execute(
+                        "SELECT r.id AS relation_id, r.rel_type, r.source_tool, r.confidence, "
+                        "r.first_seen, r.last_seen, r.seen_count, "
+                        "r.src_id, r.dst_id, "
+                        "s.kind AS src_kind, s.value AS src_value, "
+                        "d.kind AS dst_kind, d.value AS dst_value "
+                        "FROM relations r "
+                        "JOIN entities s ON s.id = r.src_id "
+                        "JOIN entities d ON d.id = r.dst_id "
+                        "WHERE r.src_id = ? OR r.dst_id = ? ORDER BY r.id",
+                        (node_id, node_id),
+                    ).fetchall()
+                )
+
+            new_neighbors: set[int] = set()
+            for row in hop_edges:
                 relation_id = int(row["relation_id"])
-                if relation_id in seen_edges:
+                if relation_id in seen_edges or len(edges) >= limit:
                     continue
                 seen_edges.add(relation_id)
-                for key in ("src_id", "dst_id"):
-                    neighbor = int(row[key])
-                    if neighbor not in node_ids:
-                        neighbor_ids.add(neighbor)
                 edges.append(
                     {
                         "id": relation_id,
@@ -178,14 +194,20 @@ def collect_graph_subgraph(target: str, limit: int = 200, db_path: Path | None =
                         "seen_count": int(row["seen_count"]),
                     }
                 )
+                for key in ("src_id", "dst_id"):
+                    neighbor = int(row[key])
+                    if neighbor not in visited:
+                        new_neighbors.add(neighbor)
 
-        # Подтягиваем соседей первого уровня, чтобы рёбра были замкнуты в выборке.
-        for neighbor in sorted(neighbor_ids):
-            if len(nodes) >= limit:
-                break
-            neighbor_row = conn.execute("SELECT * FROM entities WHERE id = ?", (neighbor,)).fetchone()
-            if neighbor_row is not None:
-                nodes.append(dict(neighbor_row))
+            # Подтягиваем узлы нового хопа, чтобы рёбра были замкнуты в выборке.
+            for neighbor in sorted(new_neighbors):
+                if len(nodes) >= limit:
+                    break
+                neighbor_row = conn.execute("SELECT * FROM entities WHERE id = ?", (neighbor,)).fetchone()
+                if neighbor_row is not None:
+                    nodes.append(dict(neighbor_row))
+                visited.add(neighbor)
+            frontier = new_neighbors
 
         result["nodes"] = redact_obj(nodes)[:limit]
         result["edges"] = redact_obj(edges)[:limit]
@@ -477,10 +499,13 @@ def render_html_report(report_data: dict, graph: dict, methodology: list[dict]) 
         head.append('<p class="muted">Tool calls from audit logs related to this target (redacted).</p>')
         head.append("<table><thead><tr><th>ts_utc</th><th>tool</th><th>status</th><th>args</th></tr></thead><tbody>")
         for entry in methodology:
+            # audit.jsonl пишет time/event, mcp_audit.jsonl — ts_utc/status: оба варианта вёрстываем.
+            ts_value = entry.get("ts_utc") or entry.get("time") or ""
+            status_value = entry.get("status") or entry.get("event") or ""
             head.append(
-                f"<tr><td>{_esc(entry.get('ts_utc'))}</td>"
+                f"<tr><td>{_esc(ts_value)}</td>"
                 f"<td>{_esc(entry.get('tool'))}</td>"
-                f"<td>{_esc(entry.get('status'))}</td>"
+                f"<td>{_esc(status_value)}</td>"
                 f"<td>{_esc(entry.get('args_summary') or entry.get('args') or '')}</td></tr>"
             )
         head.append("</tbody></table>")
@@ -532,7 +557,7 @@ _XL_STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
 <borders count="1"><border/></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
+<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs>
 </styleSheet>"""
 
 
@@ -556,10 +581,17 @@ def _xlsx_workbook_rels(sheet_count: int) -> str:
         f'Target="worksheets/sheet{i + 1}.xml"/>'
         for i in range(sheet_count)
     )
+    # Без обязательной связи на styles.xml Excel ругается на «repairable» файл.
+    # rId{sheet_count + 1} не пересекается с рИд листов rId1..rId{sheet_count}.
+    styles_rel = (
+        f'<Relationship Id="rId{sheet_count + 1}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+    )
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        f"{rels}</Relationships>"
+        f"{rels}{styles_rel}</Relationships>"
     )
 
 
@@ -603,10 +635,31 @@ def _cell_xml(ref: str, value: Any, *, header: bool = False) -> str:
     return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t>{escaped}</t></is></c>'
 
 
+def _cols_xml(rows: list[list[Any]]) -> str:
+    """Блок <cols>: автоширина по максимальному значению колонки (по строке до \n)."""
+    col_count = max((len(row) for row in rows), default=0)
+    if not col_count:
+        return ""
+    cols: list[str] = []
+    for col_index in range(col_count):
+        max_len = 0
+        for row in rows:
+            if col_index >= len(row):
+                continue
+            value = row[col_index]
+            text = "" if value is None else (value if isinstance(value, str) else str(value))
+            max_len = max(max_len, len(text.split("\n", 1)[0]))
+        width = min(80, max(12, max_len + 4))
+        cols.append(f'<col min="{col_index + 1}" max="{col_index + 1}" width="{width}" customWidth="1"/>')
+    return "<cols>" + "".join(cols) + "</cols>"
+
+
 def _sheet_xml(rows: list[list[Any]], *, header_row: bool = True) -> str:
     parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>',
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+        _cols_xml(rows),
+        "<sheetData>",
     ]
     for row_index, row in enumerate(rows):
         header = header_row and row_index == 0
