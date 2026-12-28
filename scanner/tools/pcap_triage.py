@@ -10,6 +10,7 @@ reach the response or the audit log.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import re
@@ -17,6 +18,7 @@ from subprocess import run
 import shutil
 import time
 
+from wrappers.archive import SUPPORTED_ARCHIVE_SUFFIXES, is_supported_archive, safe_unpack_context
 from wrappers.redaction import REDACTED, redact_obj, redact_text
 from wrappers.validation import ValidationError, validate_path_within
 
@@ -48,8 +50,13 @@ def validate(args: list) -> list:
     resolved = validate_path_within(raw_path, [ALLOWED_CAPTURE_DIR])
 
     ext = os.path.splitext(resolved)[1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        raise ValidationError(f"Capture file must have one of these extensions: {sorted(ALLOWED_EXTENSIONS)}")
+    # PR-11: архивы (.zip/.tar/.tar.gz/.tgz) тоже разрешены — pcap-файлы
+    # ищутся внутри безопасной распаковки (safe_unpack_context) в execute().
+    if ext not in ALLOWED_EXTENSIONS and not is_supported_archive(resolved):
+        raise ValidationError(
+            f"Capture file must have one of these extensions: {sorted(ALLOWED_EXTENSIONS)} "
+            f"or be an archive {sorted(SUPPORTED_ARCHIVE_SUFFIXES)}"
+        )
 
     if not os.path.isfile(resolved):
         raise ValidationError(f"Capture file not found: {resolved}")
@@ -393,160 +400,175 @@ def build_cleartext_samples(records: list[dict], limit: int = 10) -> list[str]:
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     capture_path = args[0] if args and isinstance(args[0], str) and args[0] else validate(list(args))[0]
 
-    binary = shutil.which(TSHARK_BINARY) or "/usr/bin/tshark"
-    if not os.path.exists(binary):
-        raise ValidationError("tshark binary is unavailable in this environment")
+    # PR-11: если вход — поддерживаемый архив, безопасно распаковываем его во
+    # временный каталог (ExitStack гарантирует удаление в любом случае) и
+    # берём первый (sorted) pcap-файл с допустимым расширением.
+    with contextlib.ExitStack() as stack:
+        if is_supported_archive(capture_path):
+            unpacked_dir = stack.enter_context(safe_unpack_context(capture_path))
+            candidates = sorted(
+                p for p in unpacked_dir.rglob("*") if p.is_file() and p.suffix.lower() in ALLOWED_EXTENSIONS
+            )
+            if not candidates:
+                raise ValidationError(
+                    f"No capture files with extensions {sorted(ALLOWED_EXTENSIONS)} found inside the archive"
+                )
+            capture_path = str(candidates[0])
 
-    effective_timeout = max(1, min(int(timeout), 120))
-    # Batch 20B (P2.4): единый дедлайн на весь пайплайн — все этапы делят
-    # один бюджет, а не получают полный effective_timeout каждый.
-    deadline = time.monotonic() + effective_timeout
+        binary = shutil.which(TSHARK_BINARY) or "/usr/bin/tshark"
+        if not os.path.exists(binary):
+            raise ValidationError("tshark binary is unavailable in this environment")
 
-    # TShark 4.2.2: -E occurrence не поддерживается — мультизначные поля
-    # разбираются в Python (_split_values/_first_value по ';' во всех вызовах).
-    # io,stat,0 на 1-пакетном файле печатает пустую таблицу (Duration: 0.000),
-    # поэтому packet_count берём из io,phs (сумма frames верхнего уровня),
-    # с фоллбэком на подсчёт frame.number.
-    phs_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "packet_count"),
-        ["-q", "-z", "io,phs"],
-        stage="packet_count",
-    )
-    packet_count, protocols = parse_phs(phs_out)
-    if packet_count <= 0:
-        frame_out = _run_tshark(
+        effective_timeout = max(1, min(int(timeout), 120))
+        # Batch 20B (P2.4): единый дедлайн на весь пайплайн — все этапы делят
+        # один бюджет, а не получают полный effective_timeout каждый.
+        deadline = time.monotonic() + effective_timeout
+
+        # TShark 4.2.2: -E occurrence не поддерживается — мультизначные поля
+        # разбираются в Python (_split_values/_first_value по ';' во всех вызовах).
+        # io,stat,0 на 1-пакетном файле печатает пустую таблицу (Duration: 0.000),
+        # поэтому packet_count берём из io,phs (сумма frames верхнего уровня),
+        # с фоллбэком на подсчёт frame.number.
+        phs_out = _run_tshark(
             binary,
             capture_path,
-            _remaining_budget(deadline, "frame_count"),
-            ["-T", "fields", "-E", "header=n", "-e", "frame.number"],
-            stage="frame_count",
+            _remaining_budget(deadline, "packet_count"),
+            ["-q", "-z", "io,phs"],
+            stage="packet_count",
         )
-        packet_count = count_frames(frame_out)
+        packet_count, protocols = parse_phs(phs_out)
+        if packet_count <= 0:
+            frame_out = _run_tshark(
+                binary,
+                capture_path,
+                _remaining_budget(deadline, "frame_count"),
+                ["-T", "fields", "-E", "header=n", "-e", "frame.number"],
+                stage="frame_count",
+            )
+            packet_count = count_frames(frame_out)
 
-    conv_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "conversations"),
-        ["-q", "-z", "conv,ip"],
-        stage="conversations",
-    )
-    conversations = parse_conversations(conv_out)
+        conv_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "conversations"),
+            ["-q", "-z", "conv,ip"],
+            stage="conversations",
+        )
+        conversations = parse_conversations(conv_out)
 
-    dns_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "dns_queries"),
-        ["-Y", "dns.flags.response == 0", "-T", "fields", "-E", "header=n", "-e", "dns.qry.name"],
-        stage="dns_queries",
-    )
-    dns_queries = parse_dns_queries(dns_out)
+        dns_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "dns_queries"),
+            ["-Y", "dns.flags.response == 0", "-T", "fields", "-E", "header=n", "-e", "dns.qry.name"],
+            stage="dns_queries",
+        )
+        dns_queries = parse_dns_queries(dns_out)
 
-    http_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "http_requests"),
-        [
-            "-Y",
-            "http.request",
-            "-T",
-            "fields",
-            "-E",
-            "header=n",
-            "-E",
-            "separator=|",
-            "-e",
-            "http.host",
-            "-e",
-            "http.request.method",
-            "-e",
-            "http.request.uri",
-            "-e",
-            "http.user_agent",
-        ],
-        stage="http_requests",
-    )
-    http_requests = parse_http_requests(http_out)
+        http_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "http_requests"),
+            [
+                "-Y",
+                "http.request",
+                "-T",
+                "fields",
+                "-E",
+                "header=n",
+                "-E",
+                "separator=|",
+                "-e",
+                "http.host",
+                "-e",
+                "http.request.method",
+                "-e",
+                "http.request.uri",
+                "-e",
+                "http.user_agent",
+            ],
+            stage="http_requests",
+        )
+        http_requests = parse_http_requests(http_out)
 
-    sni_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "tls_sni"),
-        [
-            "-Y",
-            "tls.handshake.type == 1",
-            "-T",
-            "fields",
-            "-E",
-            "header=n",
-            "-e",
-            "tls.handshake.extensions_server_name",
-        ],
-        stage="tls_sni",
-    )
-    tls_sni = parse_tls_sni(sni_out)
+        sni_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "tls_sni"),
+            [
+                "-Y",
+                "tls.handshake.type == 1",
+                "-T",
+                "fields",
+                "-E",
+                "header=n",
+                "-e",
+                "tls.handshake.extensions_server_name",
+            ],
+            stage="tls_sni",
+        )
+        tls_sni = parse_tls_sni(sni_out)
 
-    ip_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "external_ips"),
-        ["-T", "fields", "-E", "header=n", "-e", "ip.src", "-e", "ip.dst", "-e", "ipv6.src", "-e", "ipv6.dst"],
-        stage="external_ips",
-    )
-    external_ips = collect_ips(ip_out, dns_out)
+        ip_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "external_ips"),
+            ["-T", "fields", "-E", "header=n", "-e", "ip.src", "-e", "ip.dst", "-e", "ipv6.src", "-e", "ipv6.dst"],
+            stage="external_ips",
+        )
+        external_ips = collect_ips(ip_out, dns_out)
 
-    # Cleartext-индикаторы: только счётчики + маскированные примеры; сырые
-    # значения паролей/токенов в ответ и аудит не попадают (wrappers/redaction.py).
-    cleartext_out = _run_tshark(
-        binary,
-        capture_path,
-        _remaining_budget(deadline, "cleartext"),
-        [
-            "-Y",
-            # TShark 4.2.2: только валидные поля/фильтры; строковые литералы
-            # обязательно в кавычках (несуществующие поля удалены в Batch 13A.2).
-            'ftp.request.command == "USER" || ftp.request.command == "PASS" '
-            '|| http.authorization || http.request.method == "POST"',
-            "-T",
-            "fields",
-            "-E",
-            "header=n",
-            "-E",
-            "separator=|",
-            "-e",
-            "ftp.request.command",
-            "-e",
-            "ftp.request.arg",
-            "-e",
-            "http.request.line",
-            "-e",
-            "http.request.method",
-            "-e",
-            "http.request.uri",
-        ],
-        stage="cleartext",
-    )
-    cleartext_records = parse_cleartext_records(cleartext_out)
-    indicators = detect_cleartext_indicators(cleartext_records)
-    cleartext_samples = build_cleartext_samples(cleartext_records)
+        # Cleartext-индикаторы: только счётчики + маскированные примеры; сырые
+        # значения паролей/токенов в ответ и аудит не попадают (wrappers/redaction.py).
+        cleartext_out = _run_tshark(
+            binary,
+            capture_path,
+            _remaining_budget(deadline, "cleartext"),
+            [
+                "-Y",
+                # TShark 4.2.2: только валидные поля/фильтры; строковые литералы
+                # обязательно в кавычках (несуществующие поля удалены в Batch 13A.2).
+                'ftp.request.command == "USER" || ftp.request.command == "PASS" '
+                '|| http.authorization || http.request.method == "POST"',
+                "-T",
+                "fields",
+                "-E",
+                "header=n",
+                "-E",
+                "separator=|",
+                "-e",
+                "ftp.request.command",
+                "-e",
+                "ftp.request.arg",
+                "-e",
+                "http.request.line",
+                "-e",
+                "http.request.method",
+                "-e",
+                "http.request.uri",
+            ],
+            stage="cleartext",
+        )
+        cleartext_records = parse_cleartext_records(cleartext_out)
+        indicators = detect_cleartext_indicators(cleartext_records)
+        cleartext_samples = build_cleartext_samples(cleartext_records)
 
-    result = {
-        "status": "success",
-        "capture": capture_path,
-        "packet_count": packet_count,
-        # [{"protocol": ..., "frames": int, "bytes": int}, ...] из io,phs (TShark 4.2.2).
-        "protocols": protocols,
-        "top_conversations": conversations,
-        "dns_queries": dns_queries,
-        "http_requests": http_requests,
-        "tls_sni": tls_sni,
-        "external_ips": external_ips,
-        "cleartext_indicators": indicators,
-        "cleartext_samples_redacted": cleartext_samples,
-    }
+        result = {
+            "status": "success",
+            "capture": capture_path,
+            "packet_count": packet_count,
+            # [{"protocol": ..., "frames": int, "bytes": int}, ...] из io,phs (TShark 4.2.2).
+            "protocols": protocols,
+            "top_conversations": conversations,
+            "dns_queries": dns_queries,
+            "http_requests": http_requests,
+            "tls_sni": tls_sni,
+            "external_ips": external_ips,
+            "cleartext_indicators": indicators,
+            "cleartext_samples_redacted": cleartext_samples,
+        }
 
-    # Финальная страховка: redact_text по ВСЕМУ результату (http_requests,
-    # cleartext_indicators/samples, uri/query-параметры) — сырой base64 или
-    # пароль не должны попасть ни в одно поле ответа.
-    return redact_obj(result)
+        # Финальная страховка: redact_text по ВСЕМУ результату (http_requests,
+        # cleartext_indicators/samples, uri/query-параметры) — сырой base64 или
+        # пароль не должны попасть ни в одно поле ответа.
+        return redact_obj(result)

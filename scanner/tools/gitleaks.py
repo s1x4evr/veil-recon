@@ -9,6 +9,7 @@ import shutil
 from subprocess import run
 import tempfile
 
+from wrappers.archive import is_supported_archive, safe_unpack_context
 from wrappers.validation import ValidationError, validate_path_within
 
 DEFAULT_TIMEOUT = 90
@@ -48,11 +49,14 @@ def _build_command(
         binary,
         "git" if scan_mode == "git" else "dir",
         target_path,
-        "--report-format", "json",
-        "--report-path", report_path,
+        "--report-format",
+        "json",
+        "--report-path",
+        report_path,
         "--redact",
         "--no-banner",
-        "--log-level", "error",
+        "--log-level",
+        "error",
     ]
 
 
@@ -121,14 +125,31 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     target_path = args[0]
     binary = shutil.which("gitleaks") or "/opt/tools/bin/gitleaks"
 
+    # PR-11: если цель — поддерживаемый архив, безопасно распаковываем его и
+    # сканируем извлечённый каталог (dir-режим); временный каталог удаляется
+    # гарантированно в finally safe_unpack_context.
+    if os.path.isfile(target_path) and is_supported_archive(target_path):
+        with safe_unpack_context(target_path) as unpacked_dir:
+            return _scan(binary, str(unpacked_dir), timeout, source=target_path)
+
+    return _scan(binary, target_path, timeout, source=target_path)
+
+
+def _scan(
+    binary: str,
+    scan_path: str,
+    timeout: int,
+    *,
+    source: str,
+) -> dict:
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as report_file:
         report_path = report_file.name
 
-    scan_mode = "git" if _is_git_repo(target_path) else "dir"
+    scan_mode = "git" if _is_git_repo(scan_path) else "dir"
     fallback_reason: str | None = None
 
     try:
-        returncode, stderr = _run_scan(binary, scan_mode, target_path, report_path, timeout)
+        returncode, stderr = _run_scan(binary, scan_mode, scan_path, report_path, timeout)
 
         if scan_mode == "git" and (returncode not in (0, 1) or _git_scan_failed(stderr)):
             fallback_reason = (
@@ -136,19 +157,16 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 "rescanned the working tree with dir-mode"
             )
             scan_mode = "dir"
-            returncode, stderr = _run_scan(binary, scan_mode, target_path, report_path, timeout)
+            returncode, stderr = _run_scan(binary, scan_mode, scan_path, report_path, timeout)
 
         # Код 1 у gitleaks означает «находки есть» — это штатный результат, не ошибка.
         if returncode not in (0, 1):
             return {
                 "status": "error",
-                "source": target_path,
+                "source": source,
                 "scan_mode": scan_mode,
                 "returncode": returncode,
-                "error": (
-                    "gitleaks failed: "
-                    f"{stderr.strip()[:300]}"
-                ),
+                "error": (f"gitleaks failed: {stderr.strip()[:300]}"),
             }
 
         findings = _load_findings(report_path)
@@ -156,18 +174,15 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         if returncode == 1 and not findings:
             return {
                 "status": "error",
-                "source": target_path,
+                "source": source,
                 "scan_mode": scan_mode,
                 "returncode": returncode,
-                "error": (
-                    "gitleaks exited with leaks but the JSON report is empty "
-                    "or unreadable"
-                ),
+                "error": ("gitleaks exited with leaks but the JSON report is empty or unreadable"),
             }
 
         payload = {
             "status": "success",
-            "source": target_path,
+            "source": source,
             "scan_mode": scan_mode,
             "leaks_found": bool(findings),
             "findings_count": len(findings),
