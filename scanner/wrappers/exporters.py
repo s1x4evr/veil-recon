@@ -411,11 +411,17 @@ document.querySelectorAll('table[data-filterable] tbody tr').forEach(function (r
 """
 
 
-def render_html_report(report_data: dict, graph: dict, methodology: list[dict]) -> str:
-    """Полностью автономный HTML5-отчёт (dark-mode, inline CSS/JS/SVG, ноль внешних URL)."""
+def render_html_report(
+    report_data: dict, graph: dict, methodology: list[dict], rule_findings: list[dict] | None = None
+) -> str:
+    """Полностью автономный HTML5-отчёт (dark-mode, inline CSS/JS/SVG, ноль внешних URL).
+
+    ``rule_findings`` — опционально (обратная совместимость при вызове с 3 аргументами).
+    """
     report_data = report_data if isinstance(report_data, dict) else {}
     graph = graph if isinstance(graph, dict) else {}
     methodology = methodology if isinstance(methodology, list) else []
+    rule_findings = rule_findings if isinstance(rule_findings, list) else []
 
     asset = report_data.get("asset") or {}
     generated_at = report_data.get("generated_at") or ""
@@ -465,6 +471,27 @@ def render_html_report(report_data: dict, graph: dict, methodology: list[dict]) 
             )
     else:
         head.append('<p class="muted">No snapshots recorded.</p>')
+
+    # --- Rule Findings (движок правил storage.graph_rules) --------------------
+    head.append("<h2>Rule Findings</h2>")
+    if rule_findings:
+        head.append(
+            "<table><thead><tr><th>severity</th><th>rule_id</th><th>title</th>"
+            "<th>matched_entities</th><th>description</th></tr></thead><tbody>"
+        )
+        for finding in rule_findings:
+            severity = _esc(finding.get("severity"))
+            severity_class = html.escape(str(finding.get("severity") or "").lower(), quote=True)
+            head.append(
+                f'<tr><td class="sev-{severity_class}">{severity}</td>'
+                f"<td>{_esc(finding.get('rule_id'))}</td>"
+                f"<td>{_esc(finding.get('title'))}</td>"
+                f"<td>{_esc(_finding_entities_text(finding.get('matched_entities')))}</td>"
+                f"<td>{_esc(finding.get('description'))}</td></tr>"
+            )
+        head.append("</tbody></table>")
+    else:
+        head.append('<p class="muted">No rule findings triggered.</p>')
 
     # --- Events / Delta -------------------------------------------------------
     head.append(
@@ -704,7 +731,7 @@ def _xlsx_toc_rows(sheets: list[tuple[str, str, int]]) -> list[list[Any]]:
     return rows
 
 
-def _xlsx_summary_rows(report_data: dict) -> list[list[Any]]:
+def _xlsx_summary_rows(report_data: dict, rule_findings: list[dict] | None = None) -> list[list[Any]]:
     asset = report_data.get("asset") or {}
     event_counts = report_data.get("event_counts") or {}
     rows: list[list[Any]] = [["Field", "Value"]]
@@ -719,6 +746,7 @@ def _xlsx_summary_rows(report_data: dict) -> list[list[Any]]:
     rows.append(["generated_at", report_data.get("generated_at")])
     rows.append(["events_total", event_counts.get("total")])
     rows.append(["events_unacknowledged", event_counts.get("unacknowledged")])
+    rows.append(["rule_findings_count", len(rule_findings or [])])
     return rows
 
 
@@ -738,7 +766,7 @@ def _xlsx_events_rows(report_data: dict) -> list[list[Any]]:
     return rows
 
 
-def _xlsx_factgraph_rows(graph: dict) -> list[list[Any]]:
+def _xlsx_factgraph_rows(graph: dict, rule_findings: list[dict] | None = None) -> list[list[Any]]:
     rows: list[list[Any]] = [["entity_id", "kind", "value", "first_seen", "last_seen"]]
     for node in graph.get("nodes") or []:
         rows.append(
@@ -764,6 +792,19 @@ def _xlsx_factgraph_rows(graph: dict) -> list[list[Any]]:
                     edge.get("source_tool"),
                 ]
             )
+    if rule_findings:
+        rows.append([])
+        rows.append(["rule_id", "severity", "title", "matched_entities", "description"])
+        for finding in rule_findings:
+            rows.append(
+                [
+                    finding.get("rule_id"),
+                    finding.get("severity"),
+                    finding.get("title"),
+                    _finding_entities_text(finding.get("matched_entities")),
+                    finding.get("description"),
+                ]
+            )
     return rows
 
 
@@ -781,6 +822,36 @@ def _xlsx_raw_rows(report_data: dict, methodology: list[dict]) -> list[list[Any]
     return rows
 
 
+def collect_rule_findings(target: str, limit: int = 100, db_path: Path | None = None) -> list[dict]:
+    """Прогон детерминированного движка правил (``storage.graph_rules``) по target.
+
+    Возвращает находки после ``redact_obj``. Строго best-effort: отсутствующая/
+    битая БД, ошибка импорта или битый YAML правил → ``[]``, экспорт не роняется.
+    """
+    norm_target = str(target or "").strip()
+    if not norm_target:
+        return []
+    limit = _clamp_limit(limit, 1, 1000, 100)
+    try:
+        from storage import graph_rules
+
+        res = graph_rules.evaluate_rules(
+            target=norm_target,
+            db_path=db_path if db_path is not None else _fact_graph_db_path(),
+            limit=limit,
+        )
+        return redact_obj(res.get("findings") or [])
+    except Exception:  # noqa: BLE001 — best-effort: любой сбой движка правил не роняет отчёт.
+        return []
+
+
+def _finding_entities_text(matched: Any) -> str:
+    """Компактное представление ``matched_entities``: ``kind: value, ...``."""
+    if not isinstance(matched, list):
+        return ""
+    return ", ".join(f"{entity.get('kind')}: {entity.get('value')}" for entity in matched if isinstance(entity, dict))
+
+
 SHEET_DEFS = (
     ("TOC", "Оглавление: вкладки, описания, число строк"),
     ("Summary", "Метаданные актива: ownership, lifecycle, notes, даты"),
@@ -790,16 +861,19 @@ SHEET_DEFS = (
 )
 
 
-def write_xlsx_report(dest_path: Path, report_data: dict, graph: dict, methodology: list[dict]) -> dict:
+def write_xlsx_report(
+    dest_path: Path, report_data: dict, graph: dict, methodology: list[dict], rule_findings: list[dict] | None = None
+) -> dict:
     """Генерирует валидный 5-листовой .xlsx (zipfile + XML, inlineStr) в ``dest_path``."""
     report_data = report_data if isinstance(report_data, dict) else {}
     graph = graph if isinstance(graph, dict) else {}
     methodology = methodology if isinstance(methodology, list) else []
+    rule_findings = rule_findings if isinstance(rule_findings, list) else []
 
     events_rows = _xlsx_events_rows(report_data)
-    graph_rows = _xlsx_factgraph_rows(graph)
+    graph_rows = _xlsx_factgraph_rows(graph, rule_findings)
     raw_rows = _xlsx_raw_rows(report_data, methodology)
-    summary_rows = _xlsx_summary_rows(report_data)
+    summary_rows = _xlsx_summary_rows(report_data, rule_findings)
     content_rows = [summary_rows, events_rows, graph_rows, raw_rows]
     toc_rows = _xlsx_toc_rows(
         [(name, desc, len(rows)) for (name, desc), rows in zip(SHEET_DEFS[1:], content_rows, strict=True)]
@@ -836,11 +910,12 @@ def export_file_report(
     reports_dir: Path | None = None,
     graph: dict | None = None,
     methodology: list[dict] | None = None,
+    rule_findings: list[dict] | None = None,
 ) -> dict:
     """Пишет standalone-отчёт (html|xlsx) на диск и возвращает метаданные файла.
 
-    ``graph`` / ``methodology`` можно передать явно; иначе собираются
-    best-effort по target из fact_graph.db и audit-логов.
+    ``graph`` / ``methodology`` / ``rule_findings`` можно передать явно; иначе
+    собираются best-effort по target из fact_graph.db, audit-логов и движка правил.
     """
     fmt = str(fmt or "").strip().lower()
     if fmt not in {"html", "xlsx"}:
@@ -850,6 +925,7 @@ def export_file_report(
     target = str(asset.get("value") or "report")
     graph = graph if isinstance(graph, dict) else collect_graph_subgraph(target)
     methodology = methodology if isinstance(methodology, list) else collect_methodology(target)
+    rule_findings = rule_findings if isinstance(rule_findings, list) else collect_rule_findings(target)
 
     common: dict[str, Any] = {
         "status": "success",
@@ -857,10 +933,11 @@ def export_file_report(
         "target": target,
         "graph_nodes": len(graph.get("nodes") or []),
         "graph_edges": len(graph.get("edges") or []),
+        "rule_findings_count": len(rule_findings),
     }
 
     if fmt == "html":
-        content = render_html_report(report_data, graph, methodology)
+        content = render_html_report(report_data, graph, methodology, rule_findings)
         dest = report_file_path(target, "html", reports_dir=reports_dir)
         payload = content.encode("utf-8")
         dest.write_bytes(payload)
@@ -872,7 +949,7 @@ def export_file_report(
         }
 
     dest = report_file_path(target, "xlsx", reports_dir=reports_dir)
-    info = write_xlsx_report(dest, report_data, graph, methodology)
+    info = write_xlsx_report(dest, report_data, graph, methodology, rule_findings)
     payload = dest.read_bytes()
     return {
         **common,
@@ -886,6 +963,7 @@ def export_file_report(
 __all__ = [
     "collect_graph_subgraph",
     "collect_methodology",
+    "collect_rule_findings",
     "export_file_report",
     "render_html_report",
     "redact_text",

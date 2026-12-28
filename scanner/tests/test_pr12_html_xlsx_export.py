@@ -511,7 +511,62 @@ def test_pr12_html_methodology_table_css(isolated_db, tmp_path, monkeypatch):
 
 
 # ==============================================================================
-# 5. Регрессия: markdown/json без изменений
+# 5. PR-13: находки движка правил в HTML/XLSX-отчётах
+# ==============================================================================
+
+
+def test_pr13_rule_findings_in_html_and_xlsx(isolated_db, tmp_path, monkeypatch):
+    """2-хоповый граф даёт high-находку domain-to-sensitive-port в HTML и XLSX."""
+    _seed_asset(isolated_db)
+    graph_db = tmp_path / "fact_graph.db"
+    _seed_two_hop_graph(graph_db)
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(graph_db))
+
+    res_html = export_asset_report("example.com", fmt="html", db_path=isolated_db)
+    assert res_html["status"] == "success"
+    assert res_html["rule_findings_count"] >= 1
+    html_text = Path(res_html["file_path"]).read_text(encoding="utf-8")
+    assert "Rule Findings" in html_text
+    assert "domain-to-sensitive-port" in html_text
+
+    res_xlsx = export_asset_report("example.com", fmt="xlsx", db_path=isolated_db)
+    assert res_xlsx["rule_findings_count"] >= 1
+    with zipfile.ZipFile(Path(res_xlsx["file_path"])) as zf:
+        sheet2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")  # Summary
+        sheet4 = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")  # FactGraph
+    assert "rule_findings_count" in sheet2
+    assert "domain-to-sensitive-port" in sheet4
+
+
+def test_pr13_collect_rule_findings_best_effort(isolated_db, tmp_path, monkeypatch):
+    """Best-effort: отсутствующая БД → [], пустой target → []; явный db_path работает."""
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(tmp_path / "no_such_graph.db"))
+    assert exporters.collect_rule_findings("example.com") == []
+    assert exporters.collect_rule_findings("") == []
+
+    graph_db = tmp_path / "fact_graph.db"
+    _seed_two_hop_graph(graph_db)
+    findings = exporters.collect_rule_findings("example.com", db_path=graph_db)
+    assert findings
+    rule_ids = {f["rule_id"] for f in findings}
+    assert "domain-to-sensitive-port" in rule_ids
+    # Формат находки — поля для рендера без исключений.
+    for finding in findings:
+        assert {"rule_id", "severity", "title", "matched_entities", "description"} <= set(finding)
+
+
+def test_pr13_render_html_report_backward_compatible():
+    """Обратная совместимость: render_html_report с 3 аргументами работает."""
+    html_text = exporters.render_html_report(
+        {"asset": {"value": "example.com"}}, {}, [{"ts_utc": "TS", "tool": "t", "status": "ST"}]
+    )
+    assert "<!DOCTYPE html>" in html_text
+    assert "Rule Findings" in html_text
+    assert "No rule findings triggered." in html_text
+
+
+# ==============================================================================
+# 6. Регрессия: markdown/json без изменений
 # ==============================================================================
 
 
