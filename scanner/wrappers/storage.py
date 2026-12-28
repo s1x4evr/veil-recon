@@ -1268,6 +1268,10 @@ def acknowledge_events(
 EXPORT_EVENTS_LIMIT_MAX = 200
 EXPORT_SNAPSHOT_DATA_KEYS = 12
 
+# PR-12: markdown/json — существующее поведение (100% обратно совместимо);
+# html/xlsx — standalone-файлы через wrappers.exporters (stdlib-only).
+VALID_EXPORT_FORMATS = {"markdown", "json", "html", "xlsx"}
+
 
 def _latest_snapshots_per_tool(asset_id: int, db_path: Path | None = None) -> list[dict[str, Any]]:
     """Последний снапшот каждого source_tool (свежие сверху по created_at)."""
@@ -1325,8 +1329,8 @@ def export_asset_report(
     """
     db_path = Path(db_path) if db_path is not None else DB_PATH
     fmt = str(fmt or "markdown").strip().lower()
-    if fmt not in {"markdown", "json"}:
-        raise ValueError(f"Unsupported format '{fmt}'. Allowed: ['json', 'markdown']")
+    if fmt not in VALID_EXPORT_FORMATS:
+        raise ValueError(f"Unsupported format '{fmt}'. Allowed: {sorted(VALID_EXPORT_FORMATS)}")
 
     events_limit = max(1, min(int(events_limit), EXPORT_EVENTS_LIMIT_MAX))
     init_db(db_path)
@@ -1427,6 +1431,16 @@ def export_asset_report(
             "format": "json",
             "report": report,
         }
+
+    # PR-12: standalone html/xlsx — тот же редактированный отчёт, записанный
+    # в каталог отчётов; граф и методология собираются best-effort внутри
+    # wrappers.exporters (недоступная БД графа/логи не роняют экспорт).
+    if fmt in {"html", "xlsx"}:
+        from . import exporters
+
+        file_result = exporters.export_file_report(redact_obj(report_body), fmt)
+        file_result["action"] = "export"
+        return file_result
 
     # --- Markdown: компактно и без переполнения контекста MCP --------------
     lines: list[str] = [f"# Asset Report: {asset_card['value']}", ""]
