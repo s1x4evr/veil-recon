@@ -373,7 +373,7 @@ h2 { font-size: 1.2em; border-bottom: 1px solid #30363d; padding-bottom: 6px; ma
 .muted { color: #8b949e; }
 table { border-collapse: collapse; width: 100%; margin-top: 8px; }
 th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #21262d; font-size: 0.9em; vertical-align: top; word-break: break-word; }
-th { color: #8b949e; font-weight: 600; }
+th { color: #8b949e; font-weight: 600; white-space: nowrap; }
 pre.json { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 12px; overflow-x: auto; font-size: 0.85em; }
 .graph-svg { width: 100%; height: auto; background: #161b22; border: 1px solid #30363d; border-radius: 6px; }
 .graph-edge { stroke: #6e7681; stroke-width: 1.2; }
@@ -383,6 +383,7 @@ pre.json { background: #161b22; border: 1px solid #30363d; border-radius: 6px; p
 .methodology-table th { white-space: nowrap; }
 .methodology-table td:nth-child(1), .methodology-table td:nth-child(2), .methodology-table td:nth-child(3) { white-space: nowrap; width: 1%; }
 .methodology-table td:nth-child(4) { word-break: break-word; overflow-wrap: anywhere; }
+.findings-table td:nth-child(1), .findings-table td:nth-child(2) { white-space: nowrap; width: 1%; }
 .sev-critical, .sev-high { color: #f85149; }
 .sev-medium { color: #d29922; }
 .sev-low, .sev-info { color: #8b949e; }
@@ -476,7 +477,7 @@ def render_html_report(
     head.append("<h2>Rule Findings</h2>")
     if rule_findings:
         head.append(
-            "<table><thead><tr><th>severity</th><th>rule_id</th><th>title</th>"
+            '<table class="findings-table"><thead><tr><th>severity</th><th>rule_id</th><th>title</th>'
             "<th>matched_entities</th><th>description</th></tr></thead><tbody>"
         )
         for finding in rule_findings:

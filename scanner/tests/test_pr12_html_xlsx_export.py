@@ -528,6 +528,8 @@ def test_pr13_rule_findings_in_html_and_xlsx(isolated_db, tmp_path, monkeypatch)
     html_text = Path(res_html["file_path"]).read_text(encoding="utf-8")
     assert "Rule Findings" in html_text
     assert "domain-to-sensitive-port" in html_text
+    # Колонки severity/rule_id не рвутся по буквам: таблица с классом findings-table.
+    assert 'class="findings-table"' in html_text
 
     res_xlsx = export_asset_report("example.com", fmt="xlsx", db_path=isolated_db)
     assert res_xlsx["rule_findings_count"] >= 1
