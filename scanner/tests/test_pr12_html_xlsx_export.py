@@ -304,7 +304,163 @@ def test_pr12_export_file_report_rejects_unknown_format(isolated_db):
 
 
 # ==============================================================================
-# 4. Регрессия: markdown/json без изменений
+# 4. PR-12 polish: fixes из живого тестирования v1.2.0
+# ==============================================================================
+
+
+def test_pr12_xlsx_workbook_rels_links_styles(isolated_db):
+    """Fix #1: workbook.xml.rels обязан содержать связь на styles.xml (иначе Excel «чинит» файл)."""
+    _seed_asset(isolated_db)
+    res = export_asset_report("example.com", fmt="xlsx", db_path=isolated_db)
+    with zipfile.ZipFile(Path(res["file_path"])) as zf:
+        rels_xml = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    assert 'Target="styles.xml"' in rels_xml
+    assert "relationships/styles" in rels_xml
+    root = ET.fromstring(rels_xml)
+    ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+    rels = root.findall(f"{ns}Relationship")
+    ids = [r.attrib["Id"] for r in rels]
+    # 5 листов + styles; rId уникальны (styles не пересекается с sheet1..sheet5).
+    assert len(ids) == len(set(ids)) == 6
+
+
+def test_pr12_xlsx_sheets_have_autofit_cols(isolated_db):
+    """Fix #2: каждый лист содержит <cols> с customWidth="1" (автоширина колонок)."""
+    _seed_asset(isolated_db)
+    res = export_asset_report("example.com", fmt="xlsx", db_path=isolated_db)
+    with zipfile.ZipFile(Path(res["file_path"])) as zf:
+        for index in range(1, 6):
+            sheet_xml = zf.read(f"xl/worksheets/sheet{index}.xml").decode("utf-8")
+            assert "<cols>" in sheet_xml, f"sheet{index}: no <cols> block"
+            assert 'customWidth="1"' in sheet_xml, f"sheet{index}: no customWidth"
+            # 1-based индексация колонок и валидный XML.
+            root = ET.fromstring(sheet_xml)
+            cols = [el for el in root.iter() if el.tag.endswith("col")]
+            assert cols
+            mins = [int(el.attrib["min"]) for el in cols]
+            assert mins == sorted(mins) and mins[0] == 1
+
+
+def _seed_two_hop_graph(db_path: Path) -> None:
+    """domain → ip → port (2 хопа от домена)."""
+    fact_graph.upsert_graph(
+        entities=[
+            {"kind": "domain", "value": "example.com"},
+            {"kind": "ip", "value": "93.184.216.1"},
+            {"kind": "port", "value": "3389"},
+        ],
+        relations=[
+            {
+                "src_kind": "domain",
+                "src_value": "example.com",
+                "rel_type": "resolves_to",
+                "dst_kind": "ip",
+                "dst_value": "93.184.216.1",
+                "confidence": "confirmed",
+                "source_tool": "bulk_dns",
+            },
+            {
+                "src_kind": "ip",
+                "src_value": "93.184.216.1",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "3389",
+                "confidence": "inferred",
+                "source_tool": "naabu",
+            },
+        ],
+        db_path=db_path,
+    )
+
+
+def test_pr12_graph_subgraph_two_hops(isolated_db, tmp_path, monkeypatch):
+    """Fix #3: depth=2 — 3 узла и 2 ребра (domain → ip → port 3389) попадают в выборку."""
+    graph_db = tmp_path / "fact_graph.db"
+    _seed_two_hop_graph(graph_db)
+
+    graph = exporters.collect_graph_subgraph("example.com", db_path=graph_db)
+    assert graph["error"] is None
+    assert len(graph["nodes"]) == 3
+    assert len(graph["edges"]) == 2
+    values = {n["value"] for n in graph["nodes"]}
+    assert {"example.com", "93.184.216.1", "3389"} <= values
+    rel_types = {e["rel_type"] for e in graph["edges"]}
+    assert rel_types == {"resolves_to", "exposes_port"}
+
+    # depth=1 — только первый хоп: узел port в выборку не попадает.
+    shallow = exporters.collect_graph_subgraph("example.com", depth=1, db_path=graph_db)
+    assert len(shallow["nodes"]) == 2
+    assert len(shallow["edges"]) == 1
+
+
+def test_pr12_two_hop_graph_in_html_and_xlsx(isolated_db, tmp_path, monkeypatch):
+    """2-хоповый граф доезжает до HTML и до листа FactGraph в XLSX."""
+    _seed_asset(isolated_db)
+    graph_db = tmp_path / "fact_graph.db"
+    _seed_two_hop_graph(graph_db)
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(graph_db))
+
+    res_html = export_asset_report("example.com", fmt="html", db_path=isolated_db)
+    assert res_html["graph_nodes"] == 3
+    assert res_html["graph_edges"] == 2
+    html_text = Path(res_html["file_path"]).read_text(encoding="utf-8")
+    assert "3389" in html_text
+    assert "exposes_port" in html_text
+
+    res_xlsx = export_asset_report("example.com", fmt="xlsx", db_path=isolated_db)
+    assert res_xlsx["graph_nodes"] == 3
+    assert res_xlsx["graph_edges"] == 2
+    with zipfile.ZipFile(Path(res_xlsx["file_path"])) as zf:
+        sheet4 = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")
+    assert "3389" in sheet4
+    assert "exposes_port" in sheet4
+    assert "resolves_to" in sheet4
+
+
+def test_pr12_html_methodology_time_event_keys(isolated_db, tmp_path, monkeypatch):
+    """Fix #4: запись audit.jsonl с ключами time/event отображается без пустых колонок."""
+    _seed_asset(isolated_db)
+    audit_path = tmp_path / "audit.jsonl"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "time": "2026-02-03T04:05:06Z",
+                "tool": "httpx",
+                "event": "success",
+                "args": "example.com",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(exporters, "_audit_log_paths", lambda: [audit_path])
+
+    res = export_asset_report("example.com", fmt="html", db_path=isolated_db)
+    html_text = Path(res["file_path"]).read_text(encoding="utf-8")
+    assert "2026-02-03T04:05:06Z" in html_text
+    assert "success" in html_text
+    # Строка Methodology: ts_utc и status заполнены (нет пары <td></td> подряд в строке).
+    methodology_section = html_text.split("Methodology", 1)[1]
+    assert "<td></td><td>" not in methodology_section
+    assert "<td>2026-02-03T04:05:06Z</td>" in methodology_section
+    assert "<td>success</td>" in methodology_section
+
+
+def test_pr12_html_methodology_prefers_ts_utc_status():
+    """Прямой вызов render_html_report: ts_utc/status приоритетнее time/event."""
+    html_text = exporters.render_html_report(
+        {"asset": {"value": "example.com"}},
+        {},
+        [{"ts_utc": "TS", "time": "TIME", "tool": "t", "status": "ST", "event": "EV", "args": "a"}],
+    )
+    assert "<td>TS</td>" in html_text
+    assert "<td>ST</td>" in html_text
+    assert "TIME" not in html_text
+    assert "EV" not in html_text
+
+
+# ==============================================================================
+# 5. Регрессия: markdown/json без изменений
 # ==============================================================================
 
 
