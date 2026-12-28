@@ -67,6 +67,8 @@ ASYNC_TERMINAL_STATUSES = {"finished", "partial", "error"}
 # Терминальные статусы самой workflow-джобы (совпадают с TERMINAL_JOB_STATUSES
 # api/jobs.py, чтобы retention-свип не трогал живые и удалял мёртвые job-файлы).
 ACTIVE_JOB_STATUSES = ("queued", "starting", "running")
+# PR-15: терминальные статусы, из которых разрешено возобновление workflow.
+RESUMABLE_JOB_STATUSES = {"aborted", "error", "partial"}
 
 PARENT_TOOL = "workflow"
 
@@ -546,11 +548,18 @@ def run_workflow(
     poll_interval: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     worker_pid: int | None = None,
+    resume_from: dict | None = None,
 ) -> dict:
     """Прогнать все стадии workflow; состояние — в job-файл (атомарно после каждого шага).
 
     execute_fn/sleep_fn — точки подмены для юнит-тестов (по умолчанию —
     реальный execute_nested и time.sleep).
+
+    PR-15: resume_from — прошлая workflow-джоба (валидная через
+    validate_resumable_job). Успешные/пропущенные её шаги переносятся в новую
+    джобу без повторного выполнения, их результаты восстанавливают контекст
+    состояния (when-условия и fan-out each: видят прошлые факты); шаги с
+    error/timeout/partial и все невыполненные выполняются заново.
     """
     execute_fn = execute_fn or execute_nested
     poll_interval = _default_poll_interval() if poll_interval is None else float(poll_interval)
@@ -580,10 +589,34 @@ def run_workflow(
         "elapsed_seconds": 0,
         "error": None,
     }
+
+    # PR-15: перенос завершённых шагов прошлой джобы в новую (resume-контекст).
+    resumed_steps: list[str] = []
+    if resume_from is not None:
+        prev_results = resume_from.get("steps_results")
+        if not isinstance(prev_results, dict):
+            prev_results = {}
+        for step in workflow["steps"]:
+            prev_result = prev_results.get(step["id"])
+            if not isinstance(prev_result, dict):
+                continue
+            if str(prev_result.get("status") or "") in ("success", "skipped"):
+                job["steps_results"][step["id"]] = prev_result
+                job["completed_steps"].append(step["id"])
+                resumed_steps.append(step["id"])
+                # Восстановление контекста условий (alive/has_live_domains/each:)
+                # из фактов прошлых шагов — иначе resume сломал бы when-цепочки.
+                _refresh_state(state, prev_result)
+        job["resumed_from"] = resume_from.get("job_id")
+        job["resumed_steps"] = list(resumed_steps)
+
     persist_job(job_file, job)
 
     try:
         for step in workflow["steps"]:
+            # PR-15: шаг уже восстановлен из resume_from — не выполняем повторно.
+            if step["id"] in resumed_steps:
+                continue
             # PR-10 kill-switch: между шагами проверяем abort (явный job_id —
             # для workflow-воркеров без contextvar; контекст — для инлайновых
             # прогонов). Текущий шаг не стартует; результаты пройденных шагов
@@ -670,6 +703,31 @@ def run_workflow(
     job["elapsed_seconds"] = round(time.monotonic() - started, 2)
     persist_job(job_file, job)
     return job
+
+
+def validate_resumable_job(prev_job: dict | None, job_id: str) -> dict:
+    """PR-15: проверить, что джобу можно возобновить; вернуть её или ValidationError.
+
+    Допускаются только терминальные workflow-джобы со статусом из
+    RESUMABLE_JOB_STATUSES (aborted/error/partial) с записанными workflow и
+    targets — иначе resume невоспроизводим (нечем восстанавливать контекст).
+    """
+    if not isinstance(prev_job, dict):
+        raise ValidationError(f"Workflow job '{job_id}' not found")
+    if prev_job.get("tool") != PARENT_TOOL:
+        raise ValidationError(f"Job '{job_id}' is not a workflow job")
+    status = prev_job.get("status")
+    if str(status or "") not in RESUMABLE_JOB_STATUSES:
+        raise ValidationError(
+            f"Job '{job_id}' has status '{status}' and cannot be resumed (allowed: {sorted(RESUMABLE_JOB_STATUSES)})"
+        )
+    workflow_name = prev_job.get("workflow")
+    if not isinstance(workflow_name, str) or not workflow_name.strip():
+        raise ValidationError(f"Job '{job_id}' has no recorded workflow name")
+    targets = prev_job.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise ValidationError(f"Job '{job_id}' has no recorded targets")
+    return prev_job
 
 
 def read_job(job_id: str) -> dict | None:

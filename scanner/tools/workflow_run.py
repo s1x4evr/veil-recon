@@ -33,10 +33,14 @@ from tools.workflow_engine import (  # noqa: E402
     active_workflow_count,
     jobs_lock,
     load_workflow,
+    read_job,
     run_workflow,
+    validate_resumable_job,
 )
 
 _SPLIT_RE = re.compile(r"[,\s]+")
+# PR-15: job_id — строго UUID (никакого path traversal / каталожных сепараторов).
+JOB_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
 def _sanitize_target(raw: str) -> str:
@@ -65,6 +69,10 @@ def _validate_single_domain(raw: str) -> str:
 
 
 def validate(args: list[str]) -> list:
+    # PR-15: режим возобновления — ["--resume"|"resume", <job_id>].
+    if isinstance(args, list) and len(args) == 2 and str(args[0]).strip().lower() in ("--resume", "resume"):
+        return _validate_resume(args[1])
+
     if not isinstance(args, list) or len(args) != 2:
         raise ValidationError("Usage: workflow_run <workflow_name> <target_or_targets>")
 
@@ -111,6 +119,19 @@ def validate(args: list[str]) -> list:
     return [name, validated_list]
 
 
+def _validate_resume(raw_job_id) -> list:
+    """Провалидировать --resume <job_id>: джоба существует, resumable, воркфлоу цел."""
+    job_id = str(raw_job_id or "").strip()
+    if not JOB_ID_RE.fullmatch(job_id):
+        raise ValidationError(f"Invalid job_id '{job_id}': expected a UUID")
+    prev_job = validate_resumable_job(read_job(job_id), job_id)
+    name = str(prev_job.get("workflow") or "").strip().lower()
+    if name.endswith(".yaml"):
+        name = name[:-5]
+    load_workflow(name)  # Воркфлоу должен всё ещё существовать и быть валидным.
+    return [name, list(prev_job["targets"]), job_id]
+
+
 def _looks_like_ip_literal(value: str) -> bool:
     try:
         from wrappers.validation import parse_literal
@@ -120,7 +141,7 @@ def _looks_like_ip_literal(value: str) -> bool:
         return False
 
 
-def _worker(job_file: Path, workflow: dict, job_id: str, targets: list[str]) -> None:
+def _worker(job_file: Path, workflow: dict, job_id: str, targets: list[str], resume_from: dict | None = None) -> None:
     """Фоновый раннер: гоняет workflow и пишет финальное состояние в job-файл."""
     try:
         run_workflow(
@@ -129,6 +150,7 @@ def _worker(job_file: Path, workflow: dict, job_id: str, targets: list[str]) -> 
             job_id,
             job_file=job_file,
             worker_pid=os.getpid(),
+            resume_from=resume_from,
         )
     except Exception as exc:  # Раннер обязан оставить честный terminal-статус.
         try:
@@ -142,8 +164,16 @@ def _worker(job_file: Path, workflow: dict, job_id: str, targets: list[str]) -> 
 
 
 def execute(args: list[str], timeout: int = 30) -> dict:
+    resume_job_id: str | None = None
+    if len(args) >= 3 and args[2]:
+        resume_job_id = str(args[2])
     name, targets = args[0], list(args[1])
     workflow = load_workflow(name)
+
+    # PR-15: прошлую джобу валидируем ДО создания новой — fail fast, без мусорного job-файла.
+    resume_from: dict | None = None
+    if resume_job_id:
+        resume_from = validate_resumable_job(read_job(resume_job_id), resume_job_id)
 
     policy_section: dict = {}
     try:
@@ -190,7 +220,7 @@ def execute(args: list[str], timeout: int = 30) -> dict:
 
         worker = threading.Thread(
             target=_worker,
-            args=(job_file, workflow, job_id, targets),
+            args=(job_file, workflow, job_id, targets, resume_from),
             name=f"workflow-{job_id[:8]}",
             daemon=True,
         )
@@ -204,6 +234,7 @@ def execute(args: list[str], timeout: int = 30) -> dict:
         "target": display,
         "targets_count": len(targets),
         "worker_timeout": workflow["worker_timeout"],
+        **({"resumed_from": resume_job_id} if resume_job_id else {}),
         "message": (
             f"Workflow '{name}' started in background. Poll progress via "
             f"workflow_status(job_id='{job_id}') or job_status(job_id='{job_id}')."
