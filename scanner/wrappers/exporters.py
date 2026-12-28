@@ -303,8 +303,17 @@ def _svg_fact_graph(graph: dict) -> str:
     radius = min(width, height) / 2.0 - 90
     positions[center_id] = (cx, cy)
     others = nodes[1:]
+    n_others = len(others)
+    if n_others == 1:
+        # Один сосед — сверху, чтобы не лежать на одной горизонтали с длинной подписью.
+        angles = [-math.pi / 2]
+    elif n_others == 2:
+        # Два соседа — треугольником (150° и 30°), чтобы 3 узла не были коллинеарны.
+        angles = [math.radians(150), math.radians(30)]
+    else:
+        angles = [2 * math.pi * index / n_others - math.pi / 2 for index in range(n_others)]
     for index, node in enumerate(others):
-        angle = (2 * math.pi * index / max(len(others), 1)) - math.pi
+        angle = angles[index]
         ring = radius * (0.55 + 0.45 * ((index % 2) + 1) / 2.0)
         positions[node.get("id")] = (cx + ring * math.cos(angle), cy + ring * math.sin(angle))
 
@@ -315,12 +324,22 @@ def _svg_fact_graph(graph: dict) -> str:
         '<path d="M 0 0 L 10 5 L 0 10 z" fill="#6e7681"/></marker></defs>',
     ]
     for edge in edges:
-        src_pos = positions.get((edge.get("src") or {}).get("id"))
-        dst_pos = positions.get((edge.get("dst") or {}).get("id"))
+        src_id = (edge.get("src") or {}).get("id")
+        dst_id = (edge.get("dst") or {}).get("id")
+        src_pos = positions.get(src_id)
+        dst_pos = positions.get(dst_id)
         if not src_pos or not dst_pos:
             continue
+        # Укорачиваем конец линии на радиус целевого узла (+4), чтобы стрелка
+        # упиралась в границу кружка, а не в его центр.
+        dx, dy = dst_pos[0] - src_pos[0], dst_pos[1] - src_pos[1]
+        dist = math.hypot(dx, dy)
+        x2, y2 = dst_pos
+        if dist > 0:
+            trim = (14 if dst_id == center_id else 9) + 4
+            x2, y2 = dst_pos[0] - dx / dist * trim, dst_pos[1] - dy / dist * trim
         parts.append(
-            f'<line x1="{src_pos[0]:.1f}" y1="{src_pos[1]:.1f}" x2="{dst_pos[0]:.1f}" y2="{dst_pos[1]:.1f}" '
+            f'<line x1="{src_pos[0]:.1f}" y1="{src_pos[1]:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
             f'class="graph-edge" marker-end="url(#arrow)"><title>{_esc(edge.get("rel_type"))}</title></line>'
         )
     for node in nodes:
@@ -333,10 +352,11 @@ def _svg_fact_graph(graph: dict) -> str:
         # Клип длинных подписей, чтобы SVG не разъезжался.
         shown = label if len(label) <= 34 else label[:31] + "..."
         cls = "graph-node graph-node-center" if is_center else "graph-node"
+        label_y = 28 if is_center else 22
         parts.append(
             f'<g class="{cls}" transform="translate({x:.1f},{y:.1f})">'
             f'<circle r="{14 if is_center else 9}"></circle>'
-            f'<text x="16" y="4">{_esc(shown)}</text></g>'
+            f'<text text-anchor="middle" x="0" y="{label_y}">{_esc(shown)}</text></g>'
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -360,6 +380,9 @@ pre.json { background: #161b22; border: 1px solid #30363d; border-radius: 6px; p
 .graph-node circle { fill: #388bfd; stroke: #1f6feb; }
 .graph-node-center circle { fill: #f0883e; stroke: #bd561d; }
 .graph-node text { fill: #e6edf3; font-size: 11px; }
+.methodology-table th { white-space: nowrap; }
+.methodology-table td:nth-child(1), .methodology-table td:nth-child(2), .methodology-table td:nth-child(3) { white-space: nowrap; width: 1%; }
+.methodology-table td:nth-child(4) { word-break: break-word; overflow-wrap: anywhere; }
 .sev-critical, .sev-high { color: #f85149; }
 .sev-medium { color: #d29922; }
 .sev-low, .sev-info { color: #8b949e; }
@@ -497,7 +520,9 @@ def render_html_report(report_data: dict, graph: dict, methodology: list[dict]) 
     head.append("<h2>Methodology</h2>")
     if methodology:
         head.append('<p class="muted">Tool calls from audit logs related to this target (redacted).</p>')
-        head.append("<table><thead><tr><th>ts_utc</th><th>tool</th><th>status</th><th>args</th></tr></thead><tbody>")
+        head.append(
+            '<table class="methodology-table"><thead><tr><th>ts_utc</th><th>tool</th><th>status</th><th>args</th></tr></thead><tbody>'
+        )
         for entry in methodology:
             # audit.jsonl пишет time/event, mcp_audit.jsonl — ts_utc/status: оба варианта вёрстываем.
             ts_value = entry.get("ts_utc") or entry.get("time") or ""

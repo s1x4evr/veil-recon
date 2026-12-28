@@ -459,6 +459,57 @@ def test_pr12_html_methodology_prefers_ts_utc_status():
     assert "EV" not in html_text
 
 
+def test_pr12_svg_graph_layout_not_collinear(isolated_db, tmp_path, monkeypatch):
+    """Fix #5: 3 узла в SVG не лежат на одной горизонтали; подписи центрированы под узлом."""
+    _seed_asset(isolated_db)
+    graph_db = tmp_path / "fact_graph.db"
+    _seed_two_hop_graph(graph_db)
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(graph_db))
+
+    res_html = export_asset_report("example.com", fmt="html", db_path=isolated_db)
+    assert res_html["graph_nodes"] == 3
+    html_text = Path(res_html["file_path"]).read_text(encoding="utf-8")
+
+    svg_text = html_text.split("<svg", 1)[1].split("</svg>", 1)[0]
+    # Подписи — под узлом по центру (text-anchor="middle").
+    assert 'text-anchor="middle"' in svg_text
+
+    # Координаты узлов из transform="translate(x,y)": y не все одинаковые.
+    coords = re.findall(r'transform="translate\(([-\d.]+),([-\d.]+)\)"', svg_text)
+    assert len(coords) == 3
+    ys = {y for _, y in coords}
+    assert len(ys) > 1, f"all node y-coordinates identical: {coords}"
+
+
+def test_pr12_html_methodology_table_css(isolated_db, tmp_path, monkeypatch):
+    """Fix #6: таблица Methodology имеет класс methodology-table и CSS nowrap для первых колонок."""
+    _seed_asset(isolated_db)
+    audit_path = tmp_path / "mcp_audit.jsonl"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "ts_utc": "2026-01-01T00:00:00+00:00",
+                "tool": "bulk_dns",
+                "status": "ok",
+                "args": "example.com " + "x" * 80,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(exporters, "_audit_log_paths", lambda: [audit_path])
+
+    res = export_asset_report("example.com", fmt="html", db_path=isolated_db)
+    html_text = Path(res["file_path"]).read_text(encoding="utf-8")
+
+    assert 'class="methodology-table"' in html_text
+    style_text = html_text.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "white-space: nowrap" in style_text
+    assert ".methodology-table th" in style_text
+    assert ".methodology-table td:nth-child(4)" in style_text
+    assert "word-break: break-word" in style_text
+
+
 # ==============================================================================
 # 5. Регрессия: markdown/json без изменений
 # ==============================================================================
