@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from storage import graph_rules
 from storage.fact_graph import query_graph
 from wrappers.validation import ValidationError
 
@@ -62,4 +63,13 @@ def execute(args: list, timeout: int = 10) -> dict:
         since=opts.get("since"),
         limit=_as_int(opts.get("limit", 50), "limit"),
     )
-    return {"status": "success", **result}
+    payload: dict = {"status": "success", **result}
+    # PR-13: best-effort прогон YAML-правил по графу — ошибка движка правил
+    # не должна ронять graph_query; поведение всех существующих ключей
+    # не изменяется.
+    try:
+        rule_res = graph_rules.evaluate_rules(target=str(opts["value"]))
+        payload["rule_findings"] = rule_res.get("findings", [])
+    except Exception:  # noqa: BLE001 — правила строго best-effort поверх графа
+        payload["rule_findings"] = []
+    return payload

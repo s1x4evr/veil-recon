@@ -1,0 +1,95 @@
+# PR-13: стартовый набор детерминированных YAML-правил поверх fact_graph.db.
+# Схема правила валидируется storage/graph_rules.py:load_rules().
+#
+# Поддерживаемые match.type:
+#   entity_meta — поиск сущности по kind + предикаты на value (in|regex)
+#                 или meta (equals|contains|in|exists; список = OR).
+#   relation    — 1-hop паттерн (src_kind, rel_type, dst_kind,
+#                 опционально dst_value_in / dst_value_regex / min_confidence).
+#   path        — 2-hop цепочка (hop1 -> hop2, dst-узел hop2 = src hop2).
+#   fan_in      — агрегация по целевому узлу: >= min_sources источников.
+#
+# kind/rel_type берутся из ALLOWED_KINDS / ALLOWED_REL_TYPES (storage/fact_graph.py).
+
+rules:
+  - id: exposed-sensitive-port
+    title: "Хост/IP открывает чувствительный порт"
+    severity: high
+    description: >-
+      Прямой IP-адрес exposes_port на чувствительный сервис (SSH, Telnet,
+      SMB, MySQL, RDP, PostgreSQL, VNC, Redis, Elasticsearch, MongoDB,
+      Docker API). Такой порт, доступный извне, — типовая точка входа
+      для brute-force и эксплойтов; требуйте firewall-фильтр или VPN.
+    enabled: true
+    match:
+      type: relation
+      src_kind: ip
+      rel_type: exposes_port
+      dst_kind: port
+      dst_value_in: ["22", "23", "445", "3306", "3389", "5432", "5900", "6379", "9200", "27017", "2375"]
+
+  - id: domain-to-sensitive-port
+    title: "Домен/поддомен резолвится в хост с чувствительным портом"
+    severity: high
+    description: >-
+      2-hop цепочка domain/subdomain -> resolves_to -> ip -> exposes_port ->
+      чувствительный порт. Публичное DNS-имя ведёт прямо на адрес с
+      опасным сервисом: приоритет на закрытие/фильтрацию порта у владельца.
+    enabled: true
+    match:
+      type: path
+      hop1:
+        src_kind: [domain, subdomain]
+        rel_type: resolves_to
+        dst_kind: ip
+      hop2:
+        rel_type: exposes_port
+        dst_kind: port
+        dst_value_in: ["22", "23", "445", "3306", "3389", "5432", "5900", "6379", "9200", "27017", "2375"]
+
+  - id: cleartext-legacy-port
+    title: "Открыт cleartext/legacy-порт (FTP, Telnet, POP3, imap)"
+    severity: medium
+    description: >-
+      Незашифрованные legacy-протоколы (21 ftp, 23 telnet, 110 pop3, 143 imap)
+      передают креденшалы открытым текстом. Любой хост, который их публикует,
+      перехватывает учётные данные при компрометации канала.
+    enabled: true
+    match:
+      type: relation
+      src_kind: ip
+      rel_type: exposes_port
+      dst_kind: port
+      dst_value_in: ["21", "23", "110", "143"]
+
+  - id: shared-ip-cluster
+    title: ">= 3 доменов/поддоменов резолвятся в один IP"
+    severity: info
+    description: >-
+      Агрегация fan_in: три и более домена/поддомена указывают на один и тот
+      же IP. Признак shared-hosting/CDN или массовой инфраструктуры —
+      контекст для триажа: соседние домены могут быть релевантны цели.
+    enabled: true
+    match:
+      type: fan_in
+      src_kind: [domain, subdomain]
+      rel_type: resolves_to
+      dst_kind: ip
+      min_sources: 3
+
+  - id: self-signed-or-expired-cert
+    title: "Сертификат self-signed или просрочен"
+    severity: medium
+    description: >-
+      Сущность cert с мета-признаком self_signed: true или expired: true.
+      Просроченный/self-signed TLS-сертификат ломает доверие канала и часто
+      сопутствует чужеродным или отставшим сервисам на активе.
+    enabled: true
+    match:
+      type: entity_meta
+      kind: cert
+      meta:
+        - key: self_signed
+          equals: true
+        - key: expired
+          equals: true
