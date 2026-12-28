@@ -11,6 +11,7 @@ from typing import Any
 from storage.graph_ingest import ingest_tool_result
 from tools.nmap import ConfirmationRequired, pre_validated_execute
 from tools.registry import get_tool
+from wrappers.scope import RateLimitError, ScopeViolationError, enforce_scope
 from wrappers.validation import ValidationError
 from .common import (
     audit,
@@ -262,6 +263,8 @@ def execute_nested(
         if config.get("vpn_required", False):
             _assert_vpn_route()
 
+        enforce_scope(tool, args)
+
         definition = get_tool(tool)
         validated_args = definition.validate(args)
 
@@ -302,6 +305,44 @@ def execute_nested(
             finish_event["degraded_reasons"] = result.get("degraded_reasons")
         audit(finish_event)
         return result if isinstance(result, dict) else {"status": "success", "value": result}
+    except ScopeViolationError as exc:
+        audit(
+            {
+                "event": "nested_scope_violation",
+                "parent": parent_tool,
+                "tool": tool,
+                "target": exc.target,
+                "reason": exc.reason,
+                "error": str(exc),
+            }
+        )
+        return {
+            "status": "error",
+            "code": "scope_violation",
+            "http_status": 403,
+            "error": str(exc),
+            "target": exc.target,
+            "reason": exc.reason,
+        }
+    except RateLimitError as exc:
+        audit(
+            {
+                "event": "nested_rate_limited",
+                "parent": parent_tool,
+                "tool": tool,
+                "target": exc.target,
+                "retry_after": exc.retry_after,
+                "error": str(exc),
+            }
+        )
+        return {
+            "status": "error",
+            "code": "rate_limited",
+            "http_status": 429,
+            "error": str(exc),
+            "target": exc.target,
+            "retry_after": exc.retry_after,
+        }
     except Exception as exc:
         audit(
             {
@@ -329,6 +370,10 @@ def execute(
         # 2. Enforce VPN boundary if required by policy
         if config.get("vpn_required", False):
             _assert_vpn_route()
+
+        # 2.5. Scope Firewall & per-target rate limit (PR-9)
+        if not pre_validated:
+            enforce_scope(tool, args)
 
         # 3. Resolve tool definition
         definition = get_tool(tool)
@@ -436,6 +481,44 @@ def execute(
             "token": getattr(exc, "token", None),
             "error": str(exc),
             "code": "confirmation_required",
+        }
+
+    except ScopeViolationError as exc:
+        audit(
+            {
+                "event": "tool_scope_violation",
+                "tool": tool,
+                "target": exc.target,
+                "reason": exc.reason,
+                "error": str(exc),
+            }
+        )
+        return {
+            "status": "error",
+            "code": "scope_violation",
+            "http_status": 403,
+            "error": str(exc),
+            "target": exc.target,
+            "reason": exc.reason,
+        }
+
+    except RateLimitError as exc:
+        audit(
+            {
+                "event": "tool_rate_limited",
+                "tool": tool,
+                "target": exc.target,
+                "retry_after": exc.retry_after,
+                "error": str(exc),
+            }
+        )
+        return {
+            "status": "error",
+            "code": "rate_limited",
+            "http_status": 429,
+            "error": str(exc),
+            "target": exc.target,
+            "retry_after": exc.retry_after,
         }
 
     except ValidationError as exc:

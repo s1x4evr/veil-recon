@@ -8,6 +8,7 @@ __pycache__/
 
 # рантайм-состояние контейнера scanner (jobs/locks/logs/quotas) — не коммитится
 scanner/data/
+scanner/locks/
 
 # runtime audit log of the executor - not committed
 scanner/logs/

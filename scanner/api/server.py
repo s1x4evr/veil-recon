@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from wrappers.common import BASE_DIR
 from wrappers.executor import execute, sanitize_args
+from wrappers.scope import RateLimitError, ScopeViolationError, enforce_scope
 from wrappers.validation import ValidationError
 
 from api.jobs import JOB_RETENTION_SECONDS, JobManager
@@ -344,6 +345,30 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
                     },
                 )
 
+            except ScopeViolationError as exc:
+                self._send_json(
+                    403,
+                    {
+                        "status": "error",
+                        "code": "scope_violation",
+                        "error": str(exc),
+                        "target": exc.target,
+                        "reason": exc.reason,
+                    },
+                )
+
+            except RateLimitError as exc:
+                self._send_json(
+                    429,
+                    {
+                        "status": "error",
+                        "code": "rate_limited",
+                        "error": str(exc),
+                        "target": exc.target,
+                        "retry_after": exc.retry_after,
+                    },
+                )
+
             except (ValueError, ValidationError) as exc:
                 # Клиентские ошибки валидации: текст безопасен и полезен MCP.
                 self._send_json(
@@ -379,6 +404,8 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
                 from tools.registry import get_tool
                 from tools.nmap import ConfirmationRequired
 
+                enforce_scope(tool, args)
+
                 try:
                     t_def = get_tool(tool)
                     # Валидируем и получаем нормализованный список аргументов
@@ -410,6 +437,30 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
                 )
             except OverflowError as exc:
                 self._send_json(413, {"status": "error", "error": str(exc)})
+            except ScopeViolationError as exc:
+                self._send_json(
+                    403,
+                    {
+                        "status": "error",
+                        "code": "scope_violation",
+                        "error": str(exc),
+                        "target": exc.target,
+                        "reason": exc.reason,
+                    },
+                )
+
+            except RateLimitError as exc:
+                self._send_json(
+                    429,
+                    {
+                        "status": "error",
+                        "code": "rate_limited",
+                        "error": str(exc),
+                        "target": exc.target,
+                        "retry_after": exc.retry_after,
+                    },
+                )
+
             except (ValueError, ValidationError) as exc:
                 self._send_json(400, {"status": "error", "error": str(exc)})
             except Exception as exc:

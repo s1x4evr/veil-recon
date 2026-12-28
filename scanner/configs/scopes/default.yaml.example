@@ -1,0 +1,29 @@
+# Пример профиля Scope Firewall для veil-recon (PR-9).
+# Активация: скопируйте в active.yaml и задайте SCANNER_SCOPE_FILE=/opt/scanner/configs/scopes/active.yaml
+name: "example-engagement"
+enabled: true
+
+# Пассивная разведка (subfinder, crtsh, doh_dns, TI API).
+# Домены из этого списка НЕ допускаются к активному сканированию,
+# если они не указаны явно в active_targets.
+passive_domains:
+  - "example.com"
+  - "*.example.com"
+
+# Активное сканирование (nmap, naabu, httpx, ffuf, nuclei, katana, testssl и др.).
+# Поддерживаются: домены, *.wildcard, IPv4/IPv6 и CIDR.
+active_targets:
+  - "app.example.com"
+  - "93.184.216.34"
+  - "198.51.100.0/24"
+
+# Жёсткие исключения — ВСЕГДА имеют приоритет над passive_domains и active_targets.
+excluded:
+  - "status.example.com"
+  - "payments.example.com"
+  - "198.51.100.10"
+
+# Ограничения частоты запросов на одну цель (0 или null = без лимита).
+rate_limit:
+  rps: 2.0
+  burst: 4
