@@ -31,6 +31,7 @@ from typing import Any, Callable
 import yaml
 
 from tools.registry import TOOL_MODULES
+from wrappers.abort import is_aborted
 from wrappers.common import BASE_DIR, atomic_write_json
 from wrappers.executor import execute_nested
 from wrappers.policy import check_tool
@@ -583,6 +584,20 @@ def run_workflow(
 
     try:
         for step in workflow["steps"]:
+            # PR-10 kill-switch: между шагами проверяем abort (явный job_id —
+            # для workflow-воркеров без contextvar; контекст — для инлайновых
+            # прогонов). Текущий шаг не стартует; результаты пройденных шагов
+            # остаются в job-файле.
+            if is_aborted(job_id) or is_aborted():
+                job["status"] = "aborted"
+                job["aborted"] = True
+                job["current_step"] = None
+                job["error"] = "Workflow aborted by user"
+                job["end_time"] = time.time()
+                job["elapsed_seconds"] = round(time.monotonic() - started, 2)
+                persist_job(job_file, job)
+                return job
+
             job["current_step"] = step["id"]
             persist_job(job_file, job)
 
