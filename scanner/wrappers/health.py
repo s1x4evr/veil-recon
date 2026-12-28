@@ -10,6 +10,7 @@
   * остатки квот из quotas.json (read-only, дневные/месячные лимиты);
   * каталог JOBS_DIR: активные/терминальные/зависшие job-файлы;
   * каталог скриншотов browser (best-effort): объём и число файлов;
+  * сводка scope-профиля PR-9 (wrappers.scope.scope_summary, best-effort);
   * предупреждения — каждая секция деградирует независимо, функция не падает.
 
 Используется из tools/asset_manage.py как action="health" и компактный блок
@@ -25,7 +26,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from wrappers import common, quotas, storage
+from wrappers import common, quotas, scope, storage
 from storage import fact_graph
 
 # Активные статусы job-файлов (аналог api.jobs.ACTIVE_JOB_STATUSES; дубль
@@ -294,5 +295,6 @@ def collect_storage_health() -> dict:
         "quotas": _quotas_block(),
         "jobs": _jobs_block(common.BASE_DIR / "jobs"),
         "screenshots": _screenshots_block(),
+        "scope": scope.scope_summary(),
         "warnings": warnings,
     }

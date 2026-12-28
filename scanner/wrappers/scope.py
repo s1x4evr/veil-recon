@@ -41,93 +41,97 @@ class RateLimitError(ValidationError):
 
 
 # Служебные, локальные и status-инструменты — не требуют проверки сетевого скоупа.
-LOCAL_TOOLS: frozenset[str] = frozenset({
-    "api_limits",
-    "vpn_ctl",
-    "speedtest",
-    "asset_manage",
-    "asset_snapshot",
-    "asset_diff",
-    "graph_upsert",
-    "graph_query",
-    "graph_diff",
-    "get_runbook",
-    "workflow_list",
-    "workflow_status",
-    "exploit_search",
-    "exiftool",
-    "gitleaks",
-    "pcap_triage",
-    "nmap_status",
-    "subfinder_status",
-    "naabu_status",
-    "nuclei_status",
-    "gobuster_status",
-    "testssl_status",
-    "ffuf_status",
-    "cve_enrich",
-    "enrich_cve",
-    "shodan_cve",
-    "web_search",
-})
+LOCAL_TOOLS: frozenset[str] = frozenset(
+    {
+        "api_limits",
+        "vpn_ctl",
+        "speedtest",
+        "asset_manage",
+        "asset_snapshot",
+        "asset_diff",
+        "graph_upsert",
+        "graph_query",
+        "graph_diff",
+        "get_runbook",
+        "workflow_list",
+        "workflow_status",
+        "exploit_search",
+        "exiftool",
+        "gitleaks",
+        "pcap_triage",
+        "nmap_status",
+        "subfinder_status",
+        "naabu_status",
+        "nuclei_status",
+        "gobuster_status",
+        "testssl_status",
+        "ffuf_status",
+        "cve_enrich",
+        "enrich_cve",
+        "shodan_cve",
+        "web_search",
+    }
+)
 
 # Пассивная разведка и сторонние TI/OSINT API.
-PASSIVE_TOOLS: frozenset[str] = frozenset({
-    "dns",
-    "whois",
-    "subfinder",
-    "dnsx",
-    "crtsh",
-    "virustotal",
-    "email_harvest",
-    "email_breach_check",
-    "shodan_ip",
-    "shodan_ctl",
-    "bgpview",
-    "hackertarget_reverse",
-    "robtex_ip",
-    "doh_dns",
-    "censys_view",
-    "censys_search",
-    "abuseipdb_check",
-    "otx",
-    "urlscan",
-    "rapiddns",
-    "theharvester",
-    "abuse_ch",
-    "rdap",
-    "enrich_ip",
-    "enrich_domain",
-    "wayback_osint",
-    "bulk_dns",
-    "bulk_ip",
-})
+PASSIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "dns",
+        "whois",
+        "subfinder",
+        "dnsx",
+        "crtsh",
+        "virustotal",
+        "email_harvest",
+        "email_breach_check",
+        "shodan_ip",
+        "shodan_ctl",
+        "bgpview",
+        "hackertarget_reverse",
+        "robtex_ip",
+        "doh_dns",
+        "censys_view",
+        "censys_search",
+        "abuseipdb_check",
+        "otx",
+        "urlscan",
+        "rapiddns",
+        "theharvester",
+        "abuse_ch",
+        "rdap",
+        "enrich_ip",
+        "enrich_domain",
+        "wayback_osint",
+        "bulk_dns",
+        "bulk_ip",
+    }
+)
 
 # Активные инструменты, отправляющие пакеты напрямую на цель.
-ACTIVE_TOOLS: frozenset[str] = frozenset({
-    "curl",
-    "network",
-    "nmap",
-    "httpx",
-    "browser_fetch",
-    "naabu",
-    "service_fingerprint",
-    "nuclei_audit",
-    "usql",
-    "favicon_hash",
-    "katana",
-    "gobuster",
-    "html_artifacts",
-    "jarm",
-    "wafw00f",
-    "testssl",
-    "ffuf",
-    "workflow_run",
-})
-
-_DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+ACTIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "curl",
+        "network",
+        "nmap",
+        "httpx",
+        "browser_fetch",
+        "naabu",
+        "service_fingerprint",
+        "nuclei_audit",
+        "usql",
+        "favicon_hash",
+        "katana",
+        "gobuster",
+        "html_artifacts",
+        "jarm",
+        "wafw00f",
+        "testssl",
+        "ffuf",
+        "workflow_run",
+    }
 )
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
 
 @dataclass
@@ -171,12 +175,18 @@ class ScopeRuleSet:
             pass
         try:
             target_net = ipaddress.ip_network(norm, strict=False)
-            return any(
-                target_net.version == net.version and target_net.subnet_of(net)
-                for net in self.networks
-            )
         except ValueError:
             pass
+        else:
+            # Narrow by isinstance so subnet_of() gets concrete classes (pyright).
+            if isinstance(target_net, ipaddress.IPv4Network):
+                return any(
+                    isinstance(net, ipaddress.IPv4Network) and target_net.subnet_of(net) for net in self.networks
+                )
+            if isinstance(target_net, ipaddress.IPv6Network):
+                return any(
+                    isinstance(net, ipaddress.IPv6Network) and target_net.subnet_of(net) for net in self.networks
+                )
         # 2. Exact domain check
         if norm in self.domains:
             return True
@@ -270,6 +280,120 @@ def load_active_scope() -> ScopeProfile:
     return ScopeProfile.from_file(scope_path)
 
 
+def _rule_count(ruleset: ScopeRuleSet) -> int:
+    return len(ruleset.domains) + len(ruleset.wildcards) + len(ruleset.networks)
+
+
+def scope_summary(profile: ScopeProfile | None = None) -> dict[str, Any]:
+    """Компактная read-only сводка активного scope-профиля (PR-9, этап 2).
+
+    Если SCANNER_SCOPE_FILE задан, но файл отсутствует/битый — не падает,
+    а возвращает {"enabled": False, "error": ...} (health не должен деградировать
+    из-за конфигурации скоупа).
+    """
+    if profile is None:
+        try:
+            profile = load_active_scope()
+        except Exception as exc:  # noqa: BLE001 — summary обязан деградировать мягко
+            return {"enabled": False, "error": str(exc)}
+    return {
+        "enabled": profile.enabled,
+        "name": profile.name,
+        "passive_rules": _rule_count(profile.passive),
+        "active_rules": _rule_count(profile.active),
+        "excluded_rules": _rule_count(profile.excluded),
+        "rps": profile.rps,
+        "burst": profile.burst,
+    }
+
+
+def _tool_mode(tool: str) -> str:
+    if tool in LOCAL_TOOLS:
+        return "local"
+    if tool in PASSIVE_TOOLS:
+        return "passive"
+    return "active"
+
+
+def dry_run_scope(
+    tool: str,
+    args: list[str] | tuple[str, ...] | None,
+    *,
+    profile: ScopeProfile | None = None,
+) -> dict[str, Any]:
+    """Предпросмотр решения Scope Firewall для (tool, args).
+
+    Та же логика, что у enforce_scope(), но без исключений, без расхода токенов
+    rate limiter и без сетевых вызовов. Возвращает dict с решением и причиной.
+    """
+    mode = _tool_mode(tool)
+    targets = extract_targets(args)
+
+    if mode == "local":
+        return {"allowed": True, "tool": tool, "targets": targets, "mode": "local", "reason": "ok"}
+
+    if profile is None:
+        try:
+            profile = load_active_scope()
+        except Exception as exc:  # noqa: BLE001 — dry-run не должен падать на битом конфиге
+            return {
+                "allowed": False,
+                "tool": tool,
+                "targets": targets,
+                "blocked_target": None,
+                "reason": "scope_load_error",
+                "error": str(exc),
+            }
+
+    if not profile.enabled:
+        return {"allowed": True, "tool": tool, "targets": targets, "mode": mode, "reason": "scope_disabled"}
+
+    is_passive = tool in PASSIVE_TOOLS
+    for target in targets:
+        # 1. Exclusions always win
+        if profile.excluded.matches(target):
+            return {
+                "allowed": False,
+                "tool": tool,
+                "targets": targets,
+                "blocked_target": target,
+                "mode": mode,
+                "reason": "excluded",
+                "error": f"Target '{target}' is explicitly excluded by scope profile '{profile.name}'",
+            }
+        # 2. Passive vs Active firewall
+        if is_passive:
+            if not (profile.passive.matches(target) or profile.active.matches(target)):
+                return {
+                    "allowed": False,
+                    "tool": tool,
+                    "targets": targets,
+                    "blocked_target": target,
+                    "mode": mode,
+                    "reason": "out_of_scope_passive",
+                    "error": f"Target '{target}' is outside passive/active scope '{profile.name}' for tool '{tool}'",
+                }
+        else:
+            if not profile.active.matches(target):
+                hint = (
+                    " (present only in passive_domains; active scanning blocked)"
+                    if profile.passive.matches(target)
+                    else ""
+                )
+                return {
+                    "allowed": False,
+                    "tool": tool,
+                    "targets": targets,
+                    "blocked_target": target,
+                    "mode": mode,
+                    "reason": "out_of_scope_active",
+                    "error": f"Target '{target}' is outside active_targets in scope '{profile.name}' for tool '{tool}'{hint}",
+                }
+        # Rate limit в dry-run НЕ расходуется намеренно.
+
+    return {"allowed": True, "tool": tool, "targets": targets, "mode": mode, "reason": "ok"}
+
+
 def _normalize_candidate(token: str) -> str | None:
     """Extract normalized host/IP/CIDR from a raw CLI token, or None if not a target."""
     s = token.strip()
@@ -312,10 +436,26 @@ def extract_targets(args: list[str] | tuple[str, ...] | None) -> list[str]:
     seen: list[str] = []
     skip_next = False
     value_flags = {
-        "-p", "--ports", "--port", "--timeout", "--profile", "--mode",
-        "--confirm-token", "--format", "--limit", "--wordlist", "--tags",
-        "--severity", "--header", "-H", "--user-agent", "--depth",
-        "--type", "--record-type", "--action", "--workflow",
+        "-p",
+        "--ports",
+        "--port",
+        "--timeout",
+        "--profile",
+        "--mode",
+        "--confirm-token",
+        "--format",
+        "--limit",
+        "--wordlist",
+        "--tags",
+        "--severity",
+        "--header",
+        "-H",
+        "--user-agent",
+        "--depth",
+        "--type",
+        "--record-type",
+        "--action",
+        "--workflow",
     }
     for raw in args:
         token = str(raw)

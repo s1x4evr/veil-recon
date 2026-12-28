@@ -46,6 +46,10 @@ services:
       # run in detached workers and are polled via *_status tools.
       SCANNER_API_TIMEOUT: "40"
 
+      # PR-9: опциональный scope-профиль (Scope Firewall). Пустое значение =
+      # scope выключен (обратная совместимость); файл монтируется как volume.
+      SCANNER_SCOPE_FILE: "${SCANNER_SCOPE_FILE:-}"
+
       # VPN Gateway & Routing Guard
       VPN_GATEWAY: "172.30.0.2"
       VPN_GATEWAY_URL: "http://172.30.0.2:8085"

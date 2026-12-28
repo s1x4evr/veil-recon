@@ -10,8 +10,11 @@ from wrappers.scope import (
     ScopeProfile,
     ScopeRuleSet,
     ScopeViolationError,
+    _RATE_LIMITER,
+    dry_run_scope,
     enforce_scope,
     extract_targets,
+    scope_summary,
 )
 
 
@@ -41,8 +44,10 @@ def test_ruleset_domain_wildcard_and_cidr_matching():
 
 def test_extract_targets_handles_urls_hosts_ips_and_flags():
     args = [
-        "-p", "80,443",
-        "--timeout", "30",
+        "-p",
+        "80,443",
+        "--timeout",
+        "30",
         "https://app.example.com:8443/login",
         "93.184.216.34",
         "--target=198.51.100.20",
@@ -158,10 +163,7 @@ def test_executor_returns_429_on_rate_limit(tmp_path, monkeypatch):
     _RATE_LIMITER.reset()
     cfg = tmp_path / "scope_rl.yaml"
     cfg.write_text(
-        "name: rl-test\n"
-        "enabled: true\n"
-        "active_targets:\n  - app.example.com\n"
-        "rate_limit:\n  rps: 0.1\n  burst: 1\n",
+        "name: rl-test\nenabled: true\nactive_targets:\n  - app.example.com\nrate_limit:\n  rps: 0.1\n  burst: 1\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("SCANNER_SCOPE_FILE", str(cfg))
@@ -172,7 +174,9 @@ def test_executor_returns_429_on_rate_limit(tmp_path, monkeypatch):
         executor,
         "get_tool",
         lambda name: type(
-            "Dummy", (), {"validate": staticmethod(lambda a: a), "execute": staticmethod(lambda a: {"status": "success"})}
+            "Dummy",
+            (),
+            {"validate": staticmethod(lambda a: a), "execute": staticmethod(lambda a: {"status": "success"})},
         )(),
     )
     first = executor.execute("httpx", ["https://app.example.com/"])
@@ -185,3 +189,125 @@ def test_executor_returns_429_on_rate_limit(tmp_path, monkeypatch):
     assert second["http_status"] == 429
     assert second["retry_after"] > 0
     _RATE_LIMITER.reset()
+
+
+# ---------------------------------------------------------------------------
+# PR-9 этап 2: scope_summary(), dry_run_scope(), health-секция "scope"
+# ---------------------------------------------------------------------------
+
+
+def test_scope_summary_disabled(monkeypatch):
+    monkeypatch.delenv("SCANNER_SCOPE_FILE", raising=False)
+    summary = scope_summary()
+    assert summary == {
+        "enabled": False,
+        "name": "default",
+        "passive_rules": 0,
+        "active_rules": 0,
+        "excluded_rules": 0,
+        "rps": 0.0,
+        "burst": 1,
+    }
+
+
+def test_scope_summary_with_explicit_profile():
+    profile = _sample_profile(rps=2.5, burst=4)
+    summary = scope_summary(profile)
+    assert summary["enabled"] is True
+    assert summary["name"] == "acme-test"
+    assert summary["passive_rules"] == 2  # example.com + *.example.com
+    assert summary["active_rules"] == 3  # app.example.com + IP + CIDR
+    assert summary["excluded_rules"] == 2  # status.example.com + 198.51.100.10
+    assert summary["rps"] == 2.5
+    assert summary["burst"] == 4
+
+
+def test_scope_summary_missing_file_does_not_raise(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCANNER_SCOPE_FILE", str(tmp_path / "no-such-scope.yaml"))
+    summary = scope_summary()
+    assert summary["enabled"] is False
+    assert "error" in summary
+    assert "Scope file not found" in summary["error"]
+
+
+def test_scope_summary_broken_yaml_does_not_raise(tmp_path, monkeypatch):
+    bad = tmp_path / "broken.yaml"
+    bad.write_text("- not: [a mapping\n", encoding="utf-8")
+    monkeypatch.setenv("SCANNER_SCOPE_FILE", str(bad))
+    summary = scope_summary()
+    assert summary["enabled"] is False
+    assert summary.get("error")
+
+
+def test_dry_run_local_tool_is_always_allowed():
+    result = dry_run_scope("asset_manage", ["get", "anything.evil.tld"], profile=_sample_profile())
+    assert result == {
+        "allowed": True,
+        "tool": "asset_manage",
+        "targets": ["anything.evil.tld"],
+        "mode": "local",
+        "reason": "ok",
+    }
+
+
+def test_dry_run_passive_allowed_on_passive_domain():
+    result = dry_run_scope("subfinder", ["dev.example.com"], profile=_sample_profile())
+    assert result["allowed"] is True
+    assert result["targets"] == ["dev.example.com"]
+    assert result["mode"] == "passive"
+    assert result["reason"] == "ok"
+
+
+def test_dry_run_active_blocked_on_passive_only_domain():
+    result = dry_run_scope("naabu", ["dev.example.com"], profile=_sample_profile())
+    assert result["allowed"] is False
+    assert result["blocked_target"] == "dev.example.com"
+    assert result["reason"] == "out_of_scope_active"
+    assert result["mode"] == "active"
+
+
+def test_dry_run_excluded_target_blocked():
+    result = dry_run_scope("subfinder", ["status.example.com"], profile=_sample_profile())
+    assert result["allowed"] is False
+    assert result["blocked_target"] == "status.example.com"
+    assert result["reason"] == "excluded"
+
+
+def test_dry_run_reports_disabled_scope():
+    result = dry_run_scope("nmap", ["45.33.32.156"], profile=ScopeProfile(enabled=False))
+    assert result["allowed"] is True
+    assert result["reason"] == "scope_disabled"
+
+
+def test_dry_run_does_not_consume_rate_limit(tmp_path, monkeypatch):
+    from wrappers import executor
+
+    _RATE_LIMITER.reset()
+    monkeypatch.setenv("SCANNER_SCOPE_FILE", str(tmp_path / "dry.yaml"))
+    cfg = tmp_path / "dry.yaml"
+    cfg.write_text(
+        "name: dry-rl\nenabled: true\nactive_targets:\n  - app.example.com\nrate_limit:\n  rps: 0.1\n  burst: 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(executor, "_assert_vpn_route", lambda: None)
+
+    # Много dry-run'ов при burst=1 — если бы они тратили токены, bucket опустел бы.
+    for _ in range(10):
+        assert dry_run_scope("httpx", ["https://app.example.com/"])["allowed"] is True
+
+    # Реальный вызов всё ещё проходит: токен не был израсходован dry-run'ом.
+    res = executor.execute("httpx", ["https://app.example.com/"])
+    assert res.get("code") not in ("rate_limited", "scope_violation")
+    _RATE_LIMITER.reset()
+
+
+def test_health_report_contains_scope_section(monkeypatch):
+    from wrappers import health
+
+    monkeypatch.delenv("SCANNER_SCOPE_FILE", raising=False)
+    report = health.collect_storage_health()
+    assert "scope" in report
+    assert report["scope"]["enabled"] is False
+    # Существующие ключи не сломаны
+    for key in ("status", "generated_at", "assets_db", "fact_graph_db", "quotas", "jobs", "screenshots", "warnings"):
+        assert key in report
