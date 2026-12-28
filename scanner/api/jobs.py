@@ -16,6 +16,13 @@ from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
+from wrappers.abort import (
+    bind_job_context,
+    clear_job,
+    is_aborted,
+    request_abort,
+    terminate_job_processes,
+)
 from wrappers.common import BASE_DIR, atomic_write_json
 from wrappers.executor import execute, sanitize_args
 
@@ -31,7 +38,13 @@ RETENTION_SWEEP_INTERVAL_SECONDS = 300
 # завершившийся скан (nmap/naabu/subfinder) просто по старому mtime.
 ACTIVE_JOB_STATUSES = ("queued", "starting", "running")
 
-TERMINAL_JOB_STATUSES = ("finished", "partial", "error", "success")
+
+# PR-10: "aborted" — терминальный статус kill-switch'а; добавлен и в
+# TERMINAL_JOB_STATUSES, чтобы retention-свип корректно чистил .json-файлы.
+TERMINAL_JOB_STATUSES = ("finished", "partial", "error", "success", "aborted")
+
+# PR-10: статусы, из которых abort() уже ничего не переключит.
+FINISHED_JOB_STATUSES = ("completed", "failed", "aborted", "success", "error", "partial")
 
 
 @dataclass
@@ -52,6 +65,9 @@ class Job:
 
     started_at: str | None = None
     finished_at: str | None = None
+
+    # PR-10: причина отмены / человекочитаемая ошибка терминального статуса.
+    error: str | None = None
 
     result: dict[str, Any] | None = None
 
@@ -318,7 +334,73 @@ class JobManager:
             "created_at": job.created_at,
             "started_at": job.started_at,
             "finished_at": job.finished_at,
+            "error": job.error,
             "result": job.result,
+        }
+
+    # --------------------------------------------------
+    # Abort (PR-10 kill-switch)
+    # --------------------------------------------------
+
+    def abort(
+        self,
+        job_id: str,
+        reason: str = "Aborted by user",
+        grace_seconds: float = 3.0,
+    ) -> dict[str, Any]:
+        """Экстренно отменить job: флаг в реестре + SIGTERM/SIGKILL процессам.
+
+        KeyError — job_id не найден. Уже терминальные задачи — идемпотентный
+        ответ already_finished (повторный kill-switch ничего не ломает).
+        """
+        with self.lock:
+            job = self.jobs.get(job_id)
+
+            if job is None:
+                raise KeyError(job_id)
+
+            if job.status in FINISHED_JOB_STATUSES:
+                return {
+                    "status": "already_finished",
+                    "job": self.serialize(job),
+                    "termination": {"signaled_pids": [], "killed_pids": []},
+                }
+
+            was_active = job.status in ("starting", "running")
+
+        # Флаг ставим ДО переключения статуса: воркер в _run_job видит его и
+        # не перезаписывает "aborted" на "error" после смерти убитых процессов.
+        request_abort(job_id, reason=reason)
+
+        if not was_active:
+            # queued: воркер ещё не взял задачу — просто помечаем отменённой.
+            with self.lock:
+                job.status = "aborted"
+                job.finished_at = self._now()
+                job.error = reason
+                self._persist(job)
+                serialized = self.serialize(job)
+            return {
+                "status": "aborted",
+                "job": serialized,
+                "termination": {"signaled_pids": [], "killed_pids": []},
+            }
+
+        # starting/running: сначала флаг, затем убийство процессов — вне lock,
+        # чтобы grace-окно не блокировало воркер/GET /jobs.<id>.
+        termination = terminate_job_processes(job_id, grace_seconds=grace_seconds)
+
+        with self.lock:
+            job.status = "aborted"
+            job.finished_at = self._now()
+            job.error = reason
+            self._persist(job)
+            serialized = self.serialize(job)
+
+        return {
+            "status": "aborted",
+            "job": serialized,
+            "termination": termination,
         }
 
     # --------------------------------------------------
@@ -337,7 +419,9 @@ class JobManager:
                 with self.lock:
                     job = self.jobs.get(job_id)
 
-                    if job is not None:
+                    # PR-10: если abort пришёл во время работы — статус "aborted"
+                    # не трогаем (исключение — следствие убитых процессов).
+                    if job is not None and not (job.status == "aborted" or is_aborted(job_id)):
                         job.status = "error"
                         job.finished_at = self._now()
 
@@ -366,34 +450,50 @@ class JobManager:
             if job is None:
                 return
 
+            # PR-10: abort мог прийти, пока задача стояла в очереди, —
+            # тогда выполнение просто пропускаем (статус уже "aborted").
+            if job.status == "aborted" or is_aborted(job_id):
+                return
+
             job.status = "running"
             job.started_at = self._now()
 
         self._persist(job)
 
         try:
-            result = execute(
-                job.tool,
-                job.args,
-                timeout=job.timeout,
-                pre_validated=True,
-            )
+            # PR-10: весь контекст исполнения привязан к job_id — run_process_soft_timeout
+            # регистрирует подпроцессы за этой задачей, а повторный запуск после
+            # abort отваливается до старта процесса.
+            with bind_job_context(job_id):
+                result = execute(
+                    job.tool,
+                    job.args,
+                    timeout=job.timeout,
+                    pre_validated=True,
+                )
 
             with self.lock:
-                # Batch 16 (PR-5): честный терминальный статус джобы. Результат
-                # инструмента со status "partial" (обрезан по soft_timeout,
-                # degraded-агрегатор) сохраняет "partial" — он уже входит в
-                # TERMINAL_JOB_STATUSES, retention не трогает живые .out-
-                # артефакты, а чекпоинты *_status инструментов не затрагиваются.
-                result_status = result.get("status")
-                if result_status == "success":
-                    job.status = "success"
-                elif result_status == "partial":
-                    job.status = "partial"
+                # PR-10: abort во время работы — финальный статус "aborted"
+                # остаётся, результат убитого инструмента не перезаписывает его.
+                if job.status == "aborted" or is_aborted(job_id):
+                    job.result = result
+                    if job.error is None:
+                        job.error = "Aborted by user"
                 else:
-                    job.status = "error"
+                    # Batch 16 (PR-5): честный терминальный статус джобы. Результат
+                    # инструмента со status "partial" (обрезан по soft_timeout,
+                    # degraded-агрегатор) сохраняет "partial" — он уже входит в
+                    # TERMINAL_JOB_STATUSES, retention не трогает живые .out-
+                    # артефакты, а чекпоинты *_status инструментов не затрагиваются.
+                    result_status = result.get("status")
+                    if result_status == "success":
+                        job.status = "success"
+                    elif result_status == "partial":
+                        job.status = "partial"
+                    else:
+                        job.status = "error"
 
-                job.result = result
+                    job.result = result
 
                 job.finished_at = self._now()
 
@@ -401,14 +501,22 @@ class JobManager:
 
         except Exception as exc:
             with self.lock:
-                job.status = "error"
+                # PR-10: JobAbortedError / ошибки убитых процессов не должны
+                # перезаписывать терминальный статус "aborted".
+                if job.status != "aborted" and not is_aborted(job_id):
+                    job.status = "error"
 
-                job.result = {
-                    "status": "error",
-                    "data": None,
-                    "error": str(exc),
-                }
+                    job.result = {
+                        "status": "error",
+                        "data": None,
+                        "error": str(exc),
+                    }
 
-                job.finished_at = self._now()
+                    job.finished_at = self._now()
 
-            self._persist(job)
+                self._persist(job)
+
+        finally:
+            # PR-10: состояние job убираем из реестра abort'ов, чтобы запись
+            # не жила между терминальным статусом и retention-свипом.
+            clear_job(job_id)

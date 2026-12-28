@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 
+from wrappers import abort
+
 
 BASE_DIR = Path(
     os.getenv(
@@ -302,6 +304,13 @@ def run_process_soft_timeout(
     soft, grace = resolve_soft_timeout(timeout, soft_timeout, grace_seconds)
     start = time.monotonic()
 
+    # PR-10 (kill-switch): если для текущего job уже запрошен abort — не
+    # стартуем процесс вообще. JobAbortedError поднимется вверх, а api/jobs.py
+    # сохранит статус "aborted" (не перезапишет на "error").
+    job_id = abort.get_current_job_id()
+    if job_id is not None and abort.is_aborted(job_id):
+        raise abort.JobAbortedError(f"Job {job_id} aborted before process start")
+
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -311,6 +320,17 @@ def run_process_soft_timeout(
         cwd=cwd,
         env=env,
     )
+
+    # PR-10: регистрируем (pid, pgid) за job, чтобы terminate_job_processes
+    # мог достать группу; снимаем запись в finally ниже.
+    registered_pid: int | None = None
+    if job_id is not None:
+        try:
+            proc_pgid: int | None = os.getpgid(proc.pid)
+        except OSError:
+            proc_pgid = None
+        abort.register_process(proc.pid, pgid=proc_pgid, job_id=job_id)
+        registered_pid = proc.pid
 
     bufs = {"stdout": bytearray(), "stderr": bytearray()}
     state = {"truncated": False}
@@ -373,6 +393,8 @@ def run_process_soft_timeout(
             _terminate_process_group(proc, signal.SIGKILL)
             proc.wait()
     finally:
+        if registered_pid is not None:
+            abort.unregister_process(registered_pid, job_id=job_id)
         if proc.poll() is None:
             _terminate_process_group(proc, signal.SIGKILL)
             try:

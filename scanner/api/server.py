@@ -8,7 +8,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from wrappers.common import BASE_DIR
+from wrappers.common import BASE_DIR, audit
 from wrappers.executor import execute, sanitize_args
 from wrappers.scope import RateLimitError, ScopeViolationError, enforce_scope
 from wrappers.validation import ValidationError
@@ -469,6 +469,60 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
                     500,
                     {"status": "error", "error": "Internal server error"},
                 )
+            return
+
+        # --------------------------------------------------
+        # PR-10: /jobs/<job_id>/abort — kill-switch запущенной задачи.
+        # Валидация job_id — та же, что в GET /jobs/<job_id> (UUID-литерал).
+        # --------------------------------------------------
+        if path.startswith("/jobs/") and path.endswith("/abort"):
+            job_id = path[len("/jobs/") : -len("/abort")].strip()
+
+            if not UUID_RE.fullmatch(job_id):
+                self._send_json(
+                    400,
+                    {
+                        "status": "error",
+                        "error": "Invalid job id",
+                        "job_id": job_id,
+                    },
+                )
+                return
+
+            try:
+                result = job_manager.abort(job_id)
+
+                audit(
+                    {
+                        "event": "job_aborted",
+                        "job_id": job_id,
+                        "abort_status": result["status"],
+                        "termination": result.get("termination"),
+                    }
+                )
+
+                self._send_json(200, result)
+
+            except KeyError:
+                self._send_json(
+                    404,
+                    {
+                        "status": "error",
+                        "error": "Job not found",
+                        "job_id": job_id,
+                    },
+                )
+
+            except Exception as exc:
+                self._log_internal_error("/jobs/<id>/abort", exc)
+                self._send_json(
+                    500,
+                    {
+                        "status": "error",
+                        "error": "Internal server error",
+                    },
+                )
+
             return
 
         # --------------------------------------------------
