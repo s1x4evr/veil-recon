@@ -39,6 +39,10 @@ _DANGER_CHARS = set(";&|`$\n\r\t <>\\/")
 
 _USAGE = "network ip | network check <host> <port>"
 
+# r3-fix: строгий allowlist действий. Раньше любое неизвестное действие
+# (например "ping") молча падало в ветку egress-IP вместо честной ошибки.
+VALID_ACTIONS = frozenset({"ip", "check"})
+
 # v1.2.5 (P1): явный бюджет TCP-коннекта на один порт. Раньше probe наследовал
 # policy-таймаут инструмента (30s), из-за чего filtered-порты висели минуту,
 # а аудит трактовал «молчание» как успех. Дефолт 4s покрывает RTT через
@@ -112,13 +116,21 @@ def validate(args) -> list:
     executor calls validate() before execute().
     """
 
-    if not isinstance(args, list):
-        raise ValidationError("network arguments must be a list")
+    if not isinstance(args, list) or not args:
+        raise ValidationError(f"Usage: {_USAGE}")
 
-    if len(args) == 1 and args[0] == "ip":
+    action = str(args[0]).strip().lower()
+    if action not in VALID_ACTIONS:
+        raise ValidationError(
+            f"Unsupported action '{args[0]}' for 'network'. Allowed actions: {sorted(VALID_ACTIONS)}. Usage: {_USAGE}"
+        )
+
+    if action == "ip":
+        if len(args) != 1:
+            raise ValidationError("Action 'ip' takes no additional arguments. Usage: network ip")
         return ["ip"]
 
-    if len(args) != 3 or args[0] != "check":
+    if len(args) != 3:
         raise ValidationError("Usage: network check <host> <port>")
 
     host = args[1]

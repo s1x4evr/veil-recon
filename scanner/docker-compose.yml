@@ -3,6 +3,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # r3-fix: коммит сборки для scanner_health.build_commit. Для точного
+      # значения собирать с
+      #   docker compose -f scanner/docker-compose.yml build --build-arg BUILD_COMMIT=$(git rev-parse --short HEAD)
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-dev}
 
     container_name: scanner
 

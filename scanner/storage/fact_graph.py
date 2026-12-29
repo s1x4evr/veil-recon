@@ -312,20 +312,55 @@ def _validate_entity_item(item: Any) -> tuple[str, str, dict]:
     return kind, value, meta
 
 
+def _looks_like_host_port(value: str) -> bool:
+    """Значение уже привязано к хосту: ``<host>:<port>`` (IPv6 в ``[...]`` тоже ок)."""
+    if ":" not in value:
+        return False
+    host, _, tail = value.rpartition(":")
+    return bool(host) and bool(tail) and tail.isdigit()
+
+
+def _bind_port_value(kind: str, value: str, host: str) -> str:
+    """r3-fix: нормализация узла ``port`` к каноническому формату ``<host>:<port>``.
+
+    Авто-ингест (naabu/httpx) исторически пишет ``"<host>:<port>"``, а ручной
+    graph_upsert принимал голый ``"443"`` — общий узел порта притягивал чужие
+    IP на depth=2. Голый порт теперь привязывается к хосту:
+
+    * в ребре ``exposes_port`` — к ``src_value`` (src — хост, dst — порт);
+    * у явной entity kind=port с ``meta.host``/``meta.ip`` — к meta-хосту.
+
+    Значения в формате ``<host>:<port>`` остаются без изменений.
+    """
+    if kind != "port" or _looks_like_host_port(value):
+        return value
+    if not host or not host.strip():
+        return value
+    return f"{host.strip().lower()}:{value}"
+
+
 def _validate_relation_item(item: Any) -> dict:
     if not isinstance(item, dict):
         raise ValidationError("Each relation must be an object with src/dst/rel_type")
-    rel = {
-        "src_kind": _check_kind(item.get("src_kind"), "src_kind"),
-        "src_value": _normalize_value(item.get("src_value"), "src_value"),
-        "rel_type": _check_rel_type(item.get("rel_type")),
-        "dst_kind": _check_kind(item.get("dst_kind"), "dst_kind"),
-        "dst_value": _normalize_value(item.get("dst_value"), "dst_value"),
+    src_kind = _check_kind(item.get("src_kind"), "src_kind")
+    src_value = _normalize_value(item.get("src_value"), "src_value")
+    rel_type = _check_rel_type(item.get("rel_type"))
+    dst_kind = _check_kind(item.get("dst_kind"), "dst_kind")
+    dst_value = _normalize_value(item.get("dst_value"), "dst_value")
+    meta = _check_meta(item.get("meta"))
+    # r3-fix: голый порт ("443") в exposes_port → привязка к хосту-src.
+    if rel_type == "exposes_port" and dst_kind == "port":
+        dst_value = _bind_port_value(dst_kind, dst_value, src_value)
+    return {
+        "src_kind": src_kind,
+        "src_value": src_value,
+        "rel_type": rel_type,
+        "dst_kind": dst_kind,
+        "dst_value": dst_value,
         "source_tool": _check_optional_text(item.get("source_tool"), "source_tool", MAX_SOURCE_TOOL_LEN),
         "confidence": _check_confidence(item.get("confidence", "inferred")),
-        "meta": _check_meta(item.get("meta")),
+        "meta": meta,
     }
-    return rel
 
 
 def _insert_id(cur: sqlite3.Cursor) -> int:
@@ -441,6 +476,12 @@ def upsert_graph(
         # Дедупликация явных сущностей: последнее вхождение перекрывает meta.
         deduped: dict[tuple[str, str], dict] = {}
         for kind, value, meta in entity_items:
+            # r3-fix: явный порт-узел с meta.host/meta.ip привязывается к хосту —
+            # тот же канонический формат "<host>:<port>", что и у авто-ингеста.
+            if kind == "port" and not _looks_like_host_port(value):
+                host = meta.get("host") or meta.get("ip")
+                if isinstance(host, str) and host.strip():
+                    value = _bind_port_value(kind, value, host)
             deduped[(kind, value)] = meta
 
         for (kind, value), meta in deduped.items():

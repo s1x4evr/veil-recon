@@ -332,6 +332,29 @@ def _entity(kind: str, value: str) -> dict:
     return {"kind": kind, "value": value}
 
 
+def _port_tail(value: str) -> str:
+    """Номер порта из значения узла: из ``"<host>:<port>"`` — tail после
+    последней ``:`` (формат авто-ингеста и канон graph_upsert); из старых
+    записей ``"<port>"`` — само значение (или tail, если запись была
+    ``"host:port"``; у IPv6 ``[...]`` хвостовой сегмент — сам порт)."""
+    if ":" not in value:
+        return value
+    tail = value.rsplit(":", 1)[1]
+    return tail if tail else value
+
+
+def _match_port_set(value: str, port_set: set[str]) -> bool:
+    return value in port_set or _port_tail(value) in port_set
+
+
+def _dst_value_ok(value: str, match: dict) -> bool:
+    if "dst_value_in" in match and not _match_port_set(value, set(match["dst_value_in"])):
+        return False
+    if "dst_value_regex" in match and re.search(match["dst_value_regex"], value) is None:
+        return False
+    return True
+
+
 def _value_matches(value: str, pred: dict) -> bool:
     if "in" in pred:
         return value in pred["in"]
@@ -374,14 +397,6 @@ def _make_finding(rule: dict, matched_entities: list[dict], evidence: dict) -> d
         "matched_entities": matched_entities,
         "evidence": evidence,
     }
-
-
-def _dst_value_ok(value: str, match: dict) -> bool:
-    if "dst_value_in" in match and value not in match["dst_value_in"]:
-        return False
-    if "dst_value_regex" in match and re.search(match["dst_value_regex"], value) is None:
-        return False
-    return True
 
 
 def _match_entity_meta(conn: sqlite3.Connection, rule: dict, match: dict) -> list[dict]:
@@ -614,11 +629,19 @@ def evaluate_rules(
     if target is not None and str(target).strip():
         findings = [finding for finding in findings if _finding_matches_target(finding, str(target))]
 
+    # r3-fix: дедупликация по (rule_id, frozenset(matched_entities)). Набор
+    # сущностей в находке ВСЕГДА есть (каждый matcher его заполняет), но
+    # дубли могли возникать из пересечения kind-разворачиваний (relation/path
+    # перебирают списки src/dst kinds) — раньше ключ строился из отсортированного
+    # кортежа и не спасал от нестрогих повторных находок. frozenset даёт
+    # единичный счётчик на один и тот же хост с одинаковым набором сущностей;
+    # host с РАЗНЫМИ наборами (например 4 домена на одном IP) остаётся
+    # отдельными находками — каждая показывает свою конкретную связку.
     deduped: dict[tuple, dict] = {}
     for finding in findings:
         key = (
             finding["rule_id"],
-            tuple(sorted(_entity_key(entity) for entity in finding["matched_entities"])),
+            frozenset(_entity_key(entity) for entity in finding["matched_entities"]),
         )
         deduped.setdefault(key, finding)
 

@@ -229,12 +229,31 @@ def execute(args: list, timeout: int = 10) -> dict:
 
     if action == "export":
         # Batch 15 / PR-4: сводный отчёт по активу (Markdown или JSON).
-        return export_asset_report(
+        # PR-12: standalone html/xlsx additionally collect the fact-graph
+        # subgraph into the report file.
+        fmt = str(opts.get("format", "markdown")).strip().lower()
+        result = export_asset_report(
             target=target,
-            fmt=opts.get("format", "markdown"),
+            fmt=fmt,
             events_limit=int(opts.get("events_limit", 50)),
             include_acknowledged=bool(opts.get("include_acknowledged", True)),
         )
+        # r3-fix: если граф для цели пуст (graph_nodes == 0), это не должно
+        # прятаться за чистым success — актив не связан с fact-графом.
+        # Сам отчёт продолжает отдаваться, добавляем только degraded-маркер.
+        try:
+            graph_nodes = int(result.get("graph_nodes") or 0)
+        except (TypeError, ValueError):
+            graph_nodes = 0
+        if fmt in {"html", "xlsx"} and result.get("status") == "success" and graph_nodes == 0:
+            result["degraded"] = True
+            reasons = result.get("degraded_reasons")
+            if not isinstance(reasons, list):
+                reasons = []
+            if "asset_not_linked_to_graph" not in reasons:
+                reasons.append("asset_not_linked_to_graph")
+            result["degraded_reasons"] = reasons
+        return result
 
     if action == "health":
         # Batch 19 / PR-8: read-only компактный срез хранилища/квот без

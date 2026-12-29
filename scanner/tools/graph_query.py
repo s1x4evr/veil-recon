@@ -67,9 +67,35 @@ def execute(args: list, timeout: int = 10) -> dict:
     # PR-13: best-effort прогон YAML-правил по графу — ошибка движка правил
     # не должна ронять graph_query; поведение всех существующих ключей
     # не изменяется.
+    # r3-fix: каждая находка обязана нести matched_entities (что именно
+    # сработало: домен/IP/порт) — движок это гарантирует, но здесь
+    # дополнительно отбрасываем аномальные находки без набора сущностей,
+    # чтобы счётчик rule_findings никогда не завышался безымянными записями.
     try:
         rule_res = graph_rules.evaluate_rules(target=str(opts["value"]))
-        payload["rule_findings"] = rule_res.get("findings", [])
+        findings = [
+            finding
+            for finding in (rule_res.get("findings") or [])
+            if isinstance(finding, dict) and finding.get("matched_entities")
+        ]
+        # Дедупликация на ответе graph_query: (rule_id, frozenset(matched_entities)) —
+        # один и тот же хост с одинаковым набором сущностей считается один раз.
+        seen: set[tuple] = set()
+        unique_findings: list[dict] = []
+        for finding in findings:
+            key = (
+                str(finding.get("rule_id") or ""),
+                frozenset(
+                    f"{entity.get('kind')}:{entity.get('value')}"
+                    for entity in finding["matched_entities"]
+                    if isinstance(entity, dict)
+                ),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_findings.append(finding)
+        payload["rule_findings"] = unique_findings
     except Exception:  # noqa: BLE001 — правила строго best-effort поверх графа
         payload["rule_findings"] = []
     return payload

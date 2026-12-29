@@ -31,6 +31,11 @@ ARG TESTSSL_REF=f14f6610b86fa76735ec935a9b9d165e1eec51ee
 # т.е. совместим с бинарником NUCLEI_VERSION, собранным ниже.
 ARG NUCLEI_TEMPLATES_VERSION=v10.5.4
 
+# r3-fix: коммит сборки для scanner_health (/health → build_commit читает
+# SCANNER_BUILD_COMMIT из окружения, см. api/server.py). Передаётся через
+#   docker compose build --build-arg BUILD_COMMIT=$(git rev-parse --short HEAD)
+# Дефолт "dev" — сборка из рабочего дерева без git-контекста.
+
 
 # ------------------------------------------------------------
 # Base system (bzip2 added for usql tar.bz2 extraction)
@@ -409,6 +414,11 @@ RUN useradd \
 # ------------------------------------------------------------
 
 ENV PYTHONPATH="/opt/scanner:${PYTHONPATH}"
+
+# r3-fix: api/server.py:/health отдаёт os.environ["SCANNER_BUILD_COMMIT"] как
+# build_commit; без этой связки поле всегда было пустым.
+ARG BUILD_COMMIT=dev
+ENV SCANNER_BUILD_COMMIT=${BUILD_COMMIT}
 
 COPY start-scanner.sh /usr/local/bin/start-scanner.sh
 

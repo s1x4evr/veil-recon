@@ -380,7 +380,10 @@ def network(
 
     Args:
         action: 'ip' to check outbound scanner IP, or 'check' for TCP connectivity
-          test.
+          test. Only these two actions are allowed; any unknown action (e.g.
+          'ping') is rejected with a structured validation error listing the
+          allowed actions — it is never silently downgraded to 'ip'
+          (r3-fix).
         host: Target hostname or IP (required when action='check').
         port: Target TCP port (required when action='check').
         args: Legacy argument list fallback (e.g. ['ip'] or ['check', '1.1.1.1',
@@ -388,7 +391,18 @@ def network(
     """
     if args:
         return execute_tool("network", args)
-    if action == "check":
+    action_clean = str(action or "").strip().lower()
+    if action_clean not in ("ip", "check"):
+        return json.dumps(
+            {
+                "status": "error",
+                "error": (f"Unsupported action '{action}' for 'network'. Allowed actions: ['check', 'ip']."),
+                "code": "validation_error",
+                "http_status": 400,
+            },
+            ensure_ascii=False,
+        )
+    if action_clean == "check":
         if not host or port is None:
             raise ValueError("Both 'host' and 'port' are required for action='check'")
         return execute_tool("network", ["check", str(host).strip(), str(port)])
@@ -434,11 +448,24 @@ def dnsx(
     Args:
         domain: Target domain name (e.g. 'example.com').
         args: Legacy argument list fallback.
+
+    Validation errors (missing 'domain', malformed name) return the structured
+    contract {"status": "error", "code": "validation_error", "http_status": 400,
+    "error": ...} — the same shape httpx/nmap/dns validation errors use (r3-fix);
+    the raw "status: raw" fallback string is never surfaced to the client.
     """
+    if not args and not domain:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "Parameter 'domain' is required.",
+                "code": "validation_error",
+                "http_status": 400,
+            },
+            ensure_ascii=False,
+        )
     if args:
         return execute_tool("dnsx", args, timeout=60.0)
-    if not domain:
-        raise ValueError("Parameter 'domain' is required.")
     return execute_tool("dnsx", [str(domain).strip()], timeout=60.0)
 
 

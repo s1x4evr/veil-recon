@@ -2642,7 +2642,7 @@ def test_batch9_graph_upsert_is_idempotent_and_increments_seen_count(fact_graph_
 
     first = _graph_upsert(entities=entities, relations=relations)
     assert first["status"] == "success"
-    # Считаются только явные сущности; dst-узел ребра (port 443) создаётся неявно.
+    # Считаются только явные сущности; dst-узел ребра (port) создаётся неявно.
     assert first["entities_upserted"] == 1
     assert first["relations_upserted"] == 1
 
@@ -2650,8 +2650,12 @@ def test_batch9_graph_upsert_is_idempotent_and_increments_seen_count(fact_graph_
     assert second["entities_upserted"] == 1
     assert second["relations_upserted"] == 1
 
-    port_root = fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)
+    # r3-fix: голый порт в exposes_port нормализуется к "<host>:<port>" —
+    # узел "443" без привязки к хосту больше не создаётся (иначе depth=2
+    # притягивал бы чужие IP через супер-узел порта).
+    port_root = fact_graph_mod.query_graph("port", "example.com:443", db_path=fact_graph_db)
     assert port_root["root"] is not None  # неявно созданный dst-узел на месте
+    assert fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)["root"] is None
 
     # Узел нормализован (strip+lowercase), seen_count вырос, meta смержена.
     query = fact_graph_mod.query_graph("domain", "example.com", db_path=fact_graph_db)
@@ -3875,3 +3879,295 @@ def test_doh_dns_negative_answers_are_success_and_failures_are_error(monkeypatch
     monkeypatch.setattr(doh_dns.urllib.request, "urlopen", lambda req, timeout=None: _doh_fake_response({"Status": 2}))
     res = doh_dns.execute(["_dmarc.example.com", "TXT"])
     assert res["status"] == "error"
+
+
+# ==============================================================================
+# r3-fix: регрессии боевого прогона r3 (порты в графе, дубли правил,
+#         action-allowlist network, dnsx-контракт ошибок, export degraded,
+#         build_commit)
+# ==============================================================================
+
+
+def test_r3_port_node_normalized_to_host_port(fact_graph_db):
+    """r3-fix #1: exposes_port с голым dst_value="443" нормализуется в
+    "<src_host>:443"; явный entity kind=port привязывается по meta.host/meta.ip.
+    Иначе depth=2 через общий порт-узел притягивал чужие IP."""
+    _graph_upsert(
+        entities=[{"kind": "domain", "value": "a.example.com"}],
+        relations=[
+            {
+                "src_kind": "domain",
+                "src_value": "a.example.com",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "443",
+                "source_tool": "manual",
+            },
+            {
+                "src_kind": "ip",
+                "src_value": "198.51.100.20",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "22",
+                "source_tool": "manual",
+            },
+        ],
+    )
+    # Оба порта привязаны к своим хостам; общий «супер-узел» не возникает.
+    assert fact_graph_mod.query_graph("port", "a.example.com:443", db_path=fact_graph_db)["root"] is not None
+    assert fact_graph_mod.query_graph("port", "198.51.100.20:22", db_path=fact_graph_db)["root"] is not None
+    assert fact_graph_mod.query_graph("port", "443", db_path=fact_graph_db)["root"] is None
+    assert fact_graph_mod.query_graph("port", "22", db_path=fact_graph_db)["root"] is None
+
+    # Явные port-сущности с meta.host / meta.ip — тот же канонический формат.
+    _graph_upsert(
+        entities=[
+            {"kind": "port", "value": "8443", "meta": {"host": "b.example.com"}},
+            {"kind": "port", "value": "3306", "meta": {"ip": "198.51.100.21"}},
+        ]
+    )
+    assert fact_graph_mod.query_graph("port", "b.example.com:8443", db_path=fact_graph_db)["root"] is not None
+    assert fact_graph_mod.query_graph("port", "198.51.100.21:3306", db_path=fact_graph_db)["root"] is not None
+
+    # Уже канонические "<host>:<port>" остаются как есть (идемпотентность).
+    _graph_upsert(
+        relations=[
+            {
+                "src_kind": "ip",
+                "src_value": "198.51.100.20",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "198.51.100.20:22",
+                "source_tool": "naabu",
+            }
+        ]
+    )
+    edges = fact_graph_mod.query_graph("ip", "198.51.100.20", db_path=fact_graph_db)["edges"]
+    exposes = [e for e in edges if e["rel_type"] == "exposes_port"]
+    assert {e["dst"]["value"] for e in exposes} == {"198.51.100.20:22"}
+
+
+def test_r3_rule_engine_parses_host_port_and_legacy_bare_port(fact_graph_db):
+    """r3-fix #1 (правила): exposed-sensitive-port / domain-to-sensitive-port
+    матчат и "<host>:<port>", и старые голые "<port>"-записи."""
+    from storage import graph_rules
+
+    # Старый формат: голые порты "3389"/"445" (записи до Batch 20B).
+    fact_graph_mod.upsert_graph(
+        entities=[{"kind": "domain", "value": "legacy.example.com"}],
+        relations=[
+            {
+                "src_kind": "domain",
+                "src_value": "legacy.example.com",
+                "rel_type": "resolves_to",
+                "dst_kind": "ip",
+                "dst_value": "198.51.100.30",
+            },
+            {
+                "src_kind": "ip",
+                "src_value": "198.51.100.30",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "3389",
+            },
+        ],
+        db_path=fact_graph_db,
+    )
+    # Новый формат: канонический "<host>:<port>".
+    fact_graph_mod.upsert_graph(
+        relations=[
+            {
+                "src_kind": "ip",
+                "src_value": "198.51.100.31",
+                "rel_type": "exposes_port",
+                "dst_kind": "port",
+                "dst_value": "198.51.100.31:445",
+            },
+        ],
+        db_path=fact_graph_db,
+    )
+
+    relation_rule = {
+        "id": "test-sensitive-port",
+        "title": "Sensitive port",
+        "severity": "high",
+        "description": "test",
+        "enabled": True,
+        "match": {
+            "type": "relation",
+            "src_kind": "ip",
+            "rel_type": "exposes_port",
+            "dst_kind": "port",
+            "dst_value_in": ["3389", "445"],
+        },
+    }
+    # evaluate_rules ожидает нормализованные правила (как отдаёт load_rules):
+    # src_kind/dst_kind — списки, dst_value_in — список строк.
+    validated = [graph_rules._validate_rule(relation_rule, set(), 0)]
+    res = graph_rules.evaluate_rules(db_path=fact_graph_db, rules=validated)
+    found_ips = {
+        entity["value"]
+        for finding in res["findings"]
+        for entity in finding["matched_entities"]
+        if entity["kind"] == "ip"
+    }
+    assert found_ips == {"198.51.100.30", "198.51.100.31"}
+
+    # path-правило (domain -> ip -> sensitive port) тоже парсит оба формата.
+    path_rule = {
+        "id": "test-domain-sensitive-port",
+        "title": "Domain to sensitive port",
+        "severity": "high",
+        "description": "test",
+        "enabled": True,
+        "match": {
+            "type": "path",
+            "hop1": {"src_kind": ["domain", "subdomain"], "rel_type": "resolves_to", "dst_kind": "ip"},
+            "hop2": {"rel_type": "exposes_port", "dst_kind": "port", "dst_value_in": ["3389"]},
+        },
+    }
+    res = graph_rules.evaluate_rules(db_path=fact_graph_db, rules=[graph_rules._validate_rule(path_rule, set(), 1)])
+    assert res["findings_count"] >= 1
+    values = {entity["value"] for finding in res["findings"] for entity in finding["matched_entities"]}
+    assert {"legacy.example.com", "198.51.100.30"} <= values
+
+
+def test_r3_rule_findings_always_carry_matched_entities_and_dedup(fact_graph_db):
+    """r3-fix #2: graph_query.rule_findings — каждая находка с matched_entities,
+    дедупликация по (rule_id, frozenset(matched_entities))."""
+    from tools import graph_query as graph_query_tool
+
+    rule = {
+        "id": "dup-test",
+        "title": "Dup test",
+        "severity": "high",
+        "description": "test",
+        "enabled": True,
+        "match": {"type": "entity_meta", "kind": "domain", "value": {"in": ["a.example.com"]}},
+    }
+    with patch("storage.graph_rules.load_rules", return_value=[rule]):
+        fact_graph_mod.upsert_graph(
+            entities=[{"kind": "domain", "value": "a.example.com"}],
+            db_path=fact_graph_db,
+        )
+        validated = graph_query_tool.validate([{"kind": "domain", "value": "a.example.com"}])
+        res = graph_query_tool.execute([*validated])
+
+    findings = res["rule_findings"]
+    assert findings, "правило должно сматчиться"
+    for finding in findings:
+        assert finding.get("matched_entities"), "каждая находка обязана нести matched_entities"
+    keys = [(f["rule_id"], frozenset(f"{e['kind']}:{e['value']}" for e in f["matched_entities"])) for f in findings]
+    assert len(keys) == len(set(keys)), "дубликаты (rule_id, matched_entities) в rule_findings"
+    assert res["findings_count"] if "findings_count" in res else True
+
+
+def test_r3_network_unknown_action_rejected(fact_graph_db=None):
+    """r3-fix #3: network(action='ping') — ValidationError со списком
+    допустимых action, а не молчаливый egress-IP."""
+    from tools import network as network_tool
+
+    with pytest.raises(ValidationError, match="ping"):
+        network_tool.validate(["ping"])
+    with pytest.raises(ValidationError):
+        network_tool.validate(["traceroute"])
+    with pytest.raises(ValidationError):
+        network_tool.validate([])
+    # Допустимые действия проходят валидацию как раньше.
+    assert network_tool.validate(["ip"]) == ["ip"]
+
+
+def test_r3_mcp_network_action_allowlist(monkeypatch):
+    """r3-fix #3 (MCP): неизвестный action → структурированный validation_error,
+    до execute_tool дело не доходит."""
+    called: list = []
+
+    def fake_execute_tool(tool, args, timeout=None):
+        called.append((tool, args))
+        return json.dumps({"status": "success"})
+
+    monkeypatch.setattr(mcp_server, "execute_tool", fake_execute_tool)
+
+    res = json.loads(mcp_server.network(action="ping"))
+    assert res["status"] == "error"
+    assert res["code"] == "validation_error"
+    assert res["http_status"] == 400
+    assert "ping" in res["error"] and "'ip'" in res["error"] and "'check'" in res["error"]
+    assert called == []
+
+    # Валидные action по-прежнему идут в execute_tool.
+    mcp_server.network(action="ip")
+    assert called[-1] == ("network", ["ip"])
+
+
+def test_r3_mcp_dnsx_missing_domain_structured_error(monkeypatch):
+    """r3-fix #4: dnsx без domain — структурированный validation_error,
+    а не сырая строка/ValueError."""
+    called: list = []
+
+    def fake_execute_tool(tool, args, timeout=None):
+        called.append((tool, args))
+        return json.dumps({"status": "success"})
+
+    monkeypatch.setattr(mcp_server, "execute_tool", fake_execute_tool)
+
+    res = json.loads(mcp_server.dnsx())
+    assert res["status"] == "error"
+    assert res["code"] == "validation_error"
+    assert res["http_status"] == 400
+    assert "domain" in res["error"]
+    assert called == []
+
+    # Валидный вызов идёт как раньше.
+    mcp_server.dnsx(domain="example.com")
+    assert called[-1] == ("dnsx", ["example.com"])
+
+
+def test_r3_asset_manage_export_unlinked_graph_degraded(tmp_path, monkeypatch):
+    """r3-fix #5: export с включённым графом и graph_nodes == 0 →
+    degraded=True + 'asset_not_linked_to_graph' (файл отчёта отдаётся)."""
+    from wrappers import storage as storage_mod
+
+    db = tmp_path / "assets.db"
+    storage_mod.init_db(db)
+    monkeypatch.setattr(storage_mod, "DB_PATH", db)
+    monkeypatch.setenv("SCANNER_REPORTS_DIR", str(tmp_path / "reports"))
+    # Граф существует, но цель в него не связана. Цель — example.org: другой
+    # TLD, чтобы LIKE-сопоставление подстроки (%example.org%) ничего не поймало.
+    graph_db = tmp_path / "fact_graph.db"
+    fact_graph_mod.init_db(graph_db)
+    fact_graph_mod.upsert_graph(
+        entities=[{"kind": "domain", "value": "other.example.net"}],
+        db_path=graph_db,
+    )
+    monkeypatch.setenv("SCANNER_FACT_GRAPH_DB", str(graph_db))
+
+    storage_mod.upsert_asset(target="example.org", asset_type="domain", db_path=db)
+
+    validated = asset_manage.validate(["export", "example.org", json.dumps({"format": "html"})])
+    res = asset_manage.execute([*validated])
+    assert res["status"] == "success"
+    assert res["graph_nodes"] == 0
+    assert res["degraded"] is True
+    assert "asset_not_linked_to_graph" in res["degraded_reasons"]
+    # Файл отчёта при этом реально создан и отдаётся.
+    assert Path(res["file_path"]).exists()
+
+    # Связанная цель — без деградации.
+    fact_graph_mod.upsert_graph(
+        entities=[{"kind": "domain", "value": "example.org"}],
+        db_path=graph_db,
+    )
+    res2 = asset_manage.execute([*asset_manage.validate(["export", "example.org", json.dumps({"format": "html"})])])
+    assert res2["graph_nodes"] >= 1
+    assert not res2.get("degraded")
+
+
+def test_r3_dockerfile_build_commit_wired():
+    """r3-fix #6: Dockerfile/compose прокидывают BUILD_COMMIT → SCANNER_BUILD_COMMIT."""
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG BUILD_COMMIT=dev" in dockerfile
+    assert "ENV SCANNER_BUILD_COMMIT=${BUILD_COMMIT}" in dockerfile
+    compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "BUILD_COMMIT" in compose
