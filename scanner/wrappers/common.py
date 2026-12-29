@@ -28,6 +28,30 @@ BASE_DIR = Path(
     )
 )
 
+# v1.2.6 (D-0): релизный артефакт. В контейнере VERSION копируется в
+# /opt/scanner/VERSION (Dockerfile), локально — лежит рядом с пакетом.
+# Единственный источник правды о номере релиза; API/MCP читают только его.
+VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
+FALLBACK_RELEASE = "1.2.6"
+
+
+def get_release_version() -> str:
+    """v1.2.6 (D-0): номер релиза veil-recon из scanner/VERSION.
+
+    Fail-safe: отсутствующий/битый файл не роняет ни /health, ни MCP —
+    отдаётся FALLBACK_RELEASE. Первая строка, без пробелов.
+    """
+    try:
+        text = VERSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return FALLBACK_RELEASE
+    for line in text.splitlines():
+        candidate = line.strip()
+        if candidate:
+            return candidate
+    return FALLBACK_RELEASE
+
+
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE = LOG_DIR / "audit.jsonl"
 

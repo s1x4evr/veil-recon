@@ -8,7 +8,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from wrappers.common import BASE_DIR, audit
+from wrappers.common import BASE_DIR, audit, get_release_version
 from wrappers.executor import execute, sanitize_args
 from wrappers.scope import RateLimitError, ScopeViolationError, enforce_scope
 from wrappers.validation import ValidationError
@@ -211,12 +211,18 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
         # --------------------------------------------------
 
         if path == "/health":
+            # v1.2.6 (D-0): релизная метка veil-recon берётся из
+            # scanner/VERSION (единый источник правды); контракт версии API
+            # (version: "2.0") не трогаем — release идёт отдельным полем.
             self._send_json(
                 200,
                 {
                     "status": "ok",
                     "service": "scanner-api",
                     "version": "2.0",
+                    "project": "veil-recon",
+                    "release": get_release_version(),
+                    "build_commit": os.environ.get("SCANNER_BUILD_COMMIT", "").strip(),
                 },
             )
 

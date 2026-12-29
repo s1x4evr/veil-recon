@@ -206,7 +206,12 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
     elif vt_malicious >= 3 or (abuse_score is not None and abuse_score >= 50):
         threat_level = "MALICIOUS"
         reasons.append(f"High abuse score: {abuse_score}% | VT detections: {vt_malicious}")
-    elif vt_malicious > 0 or vt_suspicious > 0 or (abuse_score is not None and abuse_score > 0) or total_reports > 0:
+    elif vt_malicious > 0 or vt_suspicious > 0 or (abuse_score is not None and abuse_score > 0):
+        # D-2 (v1.2.6): SUSPICIOUS — только при реальном взвешенном сигнале
+        # (детекты VT / abuse_score > 0). Абсолютное число исторических жалоб
+        # (total_reports > 0) больше НЕ повышает threat_level: крупные
+        # anycast-узлы (например 1.1.1.1: Reports: 382 при AbuseScore 0% и
+        # VT 0) больше не получают ложный SUSPICIOUS.
         threat_level = "SUSPICIOUS"
         vt_detail = f"VT: {vt_malicious}"
         if vt_priority:
@@ -214,6 +219,10 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
             vt_detail += f" ({vendors_str})"
         reasons.append(f"Reports: {total_reports} | AbuseScore: {abuse_score}% | {vt_detail}")
     else:
+        if total_reports > 0:
+            # D-2: количество жалоб сохраняется как информационное поле,
+            # без повышения threat_level.
+            reasons.append(f"Informational: {total_reports} historical abuse report(s) on record (no weighted signal)")
         if not vt_ok or abuse_score is None:
             threat_level = "UNVERIFIED (PARTIAL)"
             failed_srcs = [s for s in ["virustotal", "abuseipdb"] if sources_summary.get(s) != "ok"]
@@ -227,6 +236,10 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
     reputation_data = {
         "abuseipdb_score": abuse_score if abuse_score is not None else "failed",
         "total_reports_90d": total_reports,
+        "reports_note": (
+            f"{total_reports} historical report(s); informational only — "
+            "does not affect threat_level without a weighted signal (D-2)"
+        ),
         "virustotal_malicious": vt_malicious if vt_ok else "unverified",
         "virustotal_status": "ok" if vt_ok else sources_summary.get("virustotal"),
         "botnet_families": malware_families,

@@ -25,6 +25,8 @@ _ALLOWED_TYPES = {
     "CNAME",
     "SOA",
     "PTR",
+    "CAA",
+    "SRV",
 }
 
 
@@ -36,25 +38,31 @@ def validate(
         raise ValidationError("dns arguments must be a list")
 
     if len(args) not in {1, 2}:
-        raise ValidationError(
-            "Usage: dns <hostname-or-ip> [A|AAAA|MX|TXT|NS|CNAME|SOA|PTR]"
-        )
+        raise ValidationError("Usage: dns <hostname-or-ip> [A|AAAA|MX|TXT|NS|CNAME|SOA|PTR|CAA|SRV]")
 
     raw_target = str(args[0]).strip()
     is_ip = parse_literal(raw_target) is not None
 
     if is_ip:
         target = validate_ip_literal(raw_target)
-        record_type = "PTR" if len(args) == 1 else args[1].upper()
+        record_type = "PTR" if len(args) == 1 else str(args[1]).strip().upper()
         if record_type != "PTR":
             raise ValidationError("IP addresses only support PTR queries")
     else:
         target = validate_dns_name(raw_target)
-        record_type = "A" if len(args) == 1 else args[1].upper()
-        if record_type not in _ALLOWED_TYPES:
-            raise ValidationError(
-                f"Allowed DNS record types: {', '.join(sorted(_ALLOWED_TYPES))}"
-            )
+        if len(args) == 1:
+            record_type = "A"
+        else:
+            # D-4 (v1.2.6): неизвестный record_type больше НЕ молча
+            # подменяется на "A" — строгая проверка с перечнем допустимых
+            # типов (валидатор вызывается до execute(), поэтому в раннер
+            # не проходит невалидный тип ни при каком пути вызова).
+            record_type = str(args[1]).strip().upper()
+            if record_type not in _ALLOWED_TYPES:
+                raise ValidationError(
+                    f"Unknown record_type {record_type!r}. "
+                    f"Allowed DNS record types: {', '.join(sorted(_ALLOWED_TYPES))}"
+                )
 
     return [
         target,

@@ -9,9 +9,11 @@ import http.client
 import io
 import ipaddress
 import re
+import socket
 import ssl
 import urllib.error
 import urllib.parse
+
 # mmh3 ставится только в контейнерный venv (requirements.txt) — на хосте его нет.
 import mmh3  # type: ignore[import-not-found]
 
@@ -26,8 +28,7 @@ DEFAULT_TIMEOUT = 15
 MAX_FAVICON_SIZE = 1024 * 1024  # 1 MB
 MAX_REDIRECTS = 3
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 
 
@@ -70,16 +71,12 @@ def _validate_single_url(raw_target: str) -> tuple[str, str, str]:
     if not path or path == "/":
         path = "/favicon.ico"
 
-    normalized = urllib.parse.urlunparse(
-        (parsed.scheme, parsed.netloc, path, "", "", "")
-    )
+    normalized = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
     pinned_ip = resolved_ips[0]
     ip_obj = ipaddress.ip_address(pinned_ip)
     ip_host = f"[{pinned_ip}]" if ip_obj.version == 6 else pinned_ip
     pinned_netloc = f"{ip_host}:{port}" if port else ip_host
-    pinned_url = urllib.parse.urlunparse(
-        (parsed.scheme, pinned_netloc, path, "", "", "")
-    )
+    pinned_url = urllib.parse.urlunparse((parsed.scheme, pinned_netloc, path, "", "", ""))
     return normalized, pinned_url, parsed.netloc
 
 
@@ -196,8 +193,43 @@ def _tls_verification_error(exc: Exception) -> str | None:
     return None
 
 
+def _classify_network_error(exc: Exception) -> str:
+    """D-3 (v1.2.6): код структурированной сетевой ошибки.
+
+    Возвращает ``"timeout"`` / ``"tls_error"`` / ``"network_error"``. TLS-
+    oшибки отделяются от сети по типу (ssl.SSLCertVerificationError/SSLError
+    без(timeout-семантики) и по тексту (CERTIFICATE_VERIFY_FAILED и т.п.).
+    """
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, (ssl.SSLError, ssl.SSLCertVerificationError)):
+        return "tls_error"
+    if isinstance(reason, (ssl.SSLError, ssl.SSLCertVerificationError)):
+        return "tls_error"
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if "certificate" in text or "ssl" in text or "handshake" in text:
+        return "tls_error"
+    if isinstance(reason, OSError) or isinstance(exc, (ConnectionError, OSError)):
+        return "network_error"
+    return "network_error"
+
+
 def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
-    """Download favicon following safe redirects and compute cryptographic hashes."""
+    """Download favicon following safe redirects and compute cryptographic hashes.
+
+    D-3 (v1.2.6): предсказуемый структурированный контракт — необработанное
+    исключение наружу не уходит НИКОГДА (иначе MCP-обёртка скатывается в
+    неструктурированный ``status: "raw"``):
+
+    * иконка не найдена (HTTP 404/410) → ``status: "not_found"`, ``found: False``;
+    * таймаут/TLS/сеть → ``status: "error"`, ``found: False``, ``code`` ∈
+      ``timeout | tls_error | network_error``.
+    """
     if len(args) == 4:
         current_url, current_pinned, current_host, insecure = args
     else:
@@ -237,6 +269,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             if len(data) > MAX_FAVICON_SIZE:
                 return {
                     "status": "error",
+                    "found": False,
+                    "code": "network_error",
                     "target_url": current_url,
                     "error": "Favicon exceeds maximum allowed size (1 MB)",
                     "tls_verified": tls_verified,
@@ -245,6 +279,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
             if not data:
                 return {
                     "status": "error",
+                    "found": False,
+                    "code": "network_error",
                     "target_url": current_url,
                     "error": "Empty response received (0 bytes)",
                     "tls_verified": tls_verified,
@@ -259,6 +295,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
             return {
                 "status": "success",
+                "found": True,
                 "target_url": current_url,
                 "initial_target": history[0],
                 "redirect_chain": history if len(history) > 1 else None,
@@ -279,21 +316,38 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
         return {
             "status": "error",
+            "found": False,
+            "code": "network_error",
             "target_url": current_url,
             "error": f"Exceeded maximum redirect limit ({MAX_REDIRECTS})",
             "tls_verified": tls_verified,
         }
 
     except urllib.error.HTTPError as exc:
+        # D-3: 404/410 — штатный негатив (нет favicon.ico, как у example.com),
+        # а не ошибка инструмента: структурированный not_found-контракт.
+        if exc.code in (404, 410):
+            return {
+                "status": "not_found",
+                "found": False,
+                "http_status": exc.code,
+                "message": "No favicon found",
+                "target_url": current_url,
+                "tls_verified": tls_verified,
+            }
         return {
             "status": "error",
+            "found": False,
+            "code": "network_error",
             "target_url": current_url,
             "error": f"HTTP {exc.code}: {exc.reason}",
             "tls_verified": tls_verified,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — D-3: наружу только структурированный конверт
         return {
             "status": "error",
+            "found": False,
+            "code": _classify_network_error(exc),
             "target_url": current_url,
             "error": str(exc),
             "tls_verified": tls_verified,
