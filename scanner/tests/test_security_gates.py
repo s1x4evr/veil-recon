@@ -4163,6 +4163,10 @@ def test_r3_asset_manage_export_unlinked_graph_degraded(tmp_path, monkeypatch):
     assert not res2.get("degraded")
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / "Dockerfile").is_file(),
+    reason="Dockerfile is not shipped inside the scanner runtime image",
+)
 def test_r3_dockerfile_build_commit_wired():
     """r3-fix #6: Dockerfile/compose прокидывают BUILD_COMMIT → SCANNER_BUILD_COMMIT."""
     repo_root = Path(__file__).resolve().parents[1]
