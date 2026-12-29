@@ -490,6 +490,99 @@ def parse_open_ports(results: list) -> tuple[int, int]:
     return open_count, tcpwrapped_count
 
 
+# ============================================================
+# v1.2.5 (P2): incomplete-детекция (quick-таймаут / обрезанный вывод)
+# ============================================================
+
+# Маркер таймаута в stderr, который проставляет воркер (nmap.py WORKER_TEMPLATE).
+_NMAP_TIMEOUT_MARKER = "nmap timed out"
+
+# Маркер завершившегося хост-блока normal-вывода nmap.
+_NMAP_HOST_REPORT_MARKER = "Nmap scan report"
+
+
+def scan_report_incomplete(results: list) -> dict:
+    """v1.2.5 (P2): True, если результат скана неполон.
+
+    Срабатывает, когда процесс завершился по таймауту (``nmap_timeout``) ЛИБО
+    в stdout ни одного блока ``Nmap scan report`` (``missing_scan_report`` —
+    quick-скан был убит/обрезан и не отдал ни одного хоста/порта). Внешний
+    ``status`` задания не трогаем (state machine task-статусов остаётся
+    finished/error) — деградация выражается явными полями ``incomplete`` /
+    ``incomplete_reason`` / ``degraded_reasons``.
+    """
+    items = results if isinstance(results, list) else []
+    reasons: list[str] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        stderr = item.get("stderr")
+        if item.get("returncode") == -1 or (isinstance(stderr, str) and _NMAP_TIMEOUT_MARKER in stderr.lower()):
+            if "nmap_timeout" not in reasons:
+                reasons.append("nmap_timeout")
+            break
+
+    has_host_report = any(
+        isinstance(item, dict) and isinstance(item.get("stdout"), str) and _NMAP_HOST_REPORT_MARKER in item["stdout"]
+        for item in items
+    )
+    if not has_host_report and "missing_scan_report" not in reasons:
+        reasons.append("missing_scan_report")
+
+    if not reasons:
+        return {}
+
+    return {
+        "incomplete": True,
+        "incomplete_reason": reasons[0],
+        "degraded_reasons": reasons,
+    }
+
+
+def summarize_results(results: list) -> dict:
+    """v1.2.5 (P2): агрегат open_ports/parsed_hosts из results[].stdout.
+
+    Раньше nmap_status отдавал сырые results[], и потребитель, читающий
+    ``data.results[].stdout``, не мог получить агрегированные порты, не
+    парся stdout вручную. Здесь — детерминированный разбор тех же строк,
+    что и ``parse_open_ports``.
+    """
+    items = results if isinstance(results, list) else []
+    open_ports: list[dict] = []
+    seen: set[tuple] = set()
+    parsed_hosts = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        stdout = item.get("stdout")
+        if not isinstance(stdout, str):
+            continue
+        parsed_hosts += stdout.count(_NMAP_HOST_REPORT_MARKER)
+        for line in stdout.splitlines():
+            match = _NMAP_OPEN_LINE_RE.match(line)
+            if not match:
+                continue
+            key = (int(match.group(1)), match.group(2))
+            if key in seen:
+                continue
+            seen.add(key)
+            open_ports.append(
+                {
+                    "port": key[0],
+                    "protocol": match.group(2),
+                    "service": match.group(4),
+                }
+            )
+
+    return {
+        "parsed_hosts": parsed_hosts,
+        "open_ports": open_ports,
+        "open_ports_count": len(open_ports),
+    }
+
+
 def syn_proxy_degraded(results: list) -> dict:
     """Эвристика SYN-прокси / ложных open (Batch 10, NM-02).
 
@@ -501,10 +594,7 @@ def syn_proxy_degraded(results: list) -> dict:
     reasons: list[str] = []
     if open_count >= SYN_PROXY_HIGH_OPEN_COUNT:
         reasons.append(f"possible_syn_proxy_false_positives: {open_count} open ports")
-    if (
-        open_count >= SYN_PROXY_MIN_OPEN_PORTS
-        and tcpwrapped_count > open_count * SYN_PROXY_TCPWRAPPED_RATIO
-    ):
+    if open_count >= SYN_PROXY_MIN_OPEN_PORTS and tcpwrapped_count > open_count * SYN_PROXY_TCPWRAPPED_RATIO:
         reasons.append(f"tcpwrapped_majority: {tcpwrapped_count}/{open_count} open ports")
     block: dict[str, object] = {"degraded": bool(reasons), "degraded_reasons": reasons}
     if reasons:

@@ -9,7 +9,7 @@ import os
 import re
 import time
 
-from tools.nmap import syn_proxy_degraded
+from tools.nmap import scan_report_incomplete, summarize_results, syn_proxy_degraded
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
 from wrappers.validation import ValidationError
@@ -115,6 +115,22 @@ def execute(args: list, timeout: int = 10) -> dict:
         }
         # Batch 10 (NM-02): эвристика SYN-прокси / ложных open на итоговом ответе.
         result.update(syn_proxy_degraded(result["results"]))
+        # v1.2.5 (P2): агрегированные open_ports/parsed_hosts заполняются из
+        # results[].stdout (ранее потребитель получал только сырые results[]).
+        result.update(summarize_results(result["results"]))
+        # v1.2.5 (P2): quick-таймаут / обрезанный вывод без единого блока
+        # «Nmap scan report» — явные incomplete-поля; статус задания не
+        # трогаем (state machine finished/error остаётся прежним).
+        incomplete = scan_report_incomplete(result["results"])
+        if incomplete:
+            result["incomplete"] = True
+            result["incomplete_reason"] = incomplete["incomplete_reason"]
+            result["degraded"] = True
+            merged_reasons = list(result.get("degraded_reasons") or [])
+            for reason in incomplete["degraded_reasons"]:
+                if reason not in merged_reasons:
+                    merged_reasons.append(reason)
+            result["degraded_reasons"] = merged_reasons
         return result
 
     worker_pid = job.get("worker_pid")

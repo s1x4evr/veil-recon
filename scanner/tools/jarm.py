@@ -73,7 +73,24 @@ def execute(args: list, timeout: int = 35) -> dict:
                 jarm_hash = clean
                 break
 
-        if not jarm_hash or jarm_hash == "0" * 62:
+        if jarm_hash and jarm_hash == "0" * 62:
+            # v1.2.5 (P3): 62 нуля — сервер отклонил/оборвал все TLS-пробы;
+            # это не валидный JARM-отпечаток. Честный not_testable вместо
+            # error-смеси: raw_jarm сохраняется, причина явная.
+            return {
+                "status": "not_testable",
+                "testable": False,
+                "host": display_host,
+                "pinned_ip": pinned_ip,
+                "port": port,
+                "jarm": None,
+                "fingerprint": None,
+                "raw_jarm": "0" * 62,
+                "reason": "all_zero_tls_probes_rejected",
+                "message": "All JARM TLS probes were rejected or failed (all-zero fingerprint); no valid JARM value could be computed.",
+            }
+
+        if not jarm_hash:
             err_msg = stderr or stdout or "No TLS response"
             return {
                 # Batch 20B (P2.6): "error" вместо "failed" — единый словарь
