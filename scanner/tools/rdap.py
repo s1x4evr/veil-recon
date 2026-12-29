@@ -186,11 +186,7 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
         abuse_email = _find_abuse_recursively(entities)
 
-        nameservers = [
-            ns.get("ldhName", "").lower()
-            for ns in data.get("nameservers", [])
-            if ns.get("ldhName")
-        ]
+        nameservers = [ns.get("ldhName", "").lower() for ns in data.get("nameservers", []) if ns.get("ldhName")]
 
         result = {
             "status": "success",
@@ -218,6 +214,18 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 ripestat_data = _fetch_ripestat_whois(target, _rem())
                 if ripestat_data and ripestat_data.get("abuse_email"):
                     result["abuse_email"] = ripestat_data["abuse_email"]
+
+        # v1.2.7 (P2, аудит 40 §2.4): status: success при created_date: null
+        # вводил в заблуждение — «домен без регистрации» вместо «реестр не отдал
+        # события». Контракт degraded аналогичен enrich_domain/testssl_status:
+        # статус не трогаем (существующие потребители читают success), но
+        # деградация данных становится явной.
+        if result.get("created_date"):
+            result["degraded"] = False
+            result["degraded_reasons"] = []
+        else:
+            result["degraded"] = True
+            result["degraded_reasons"] = ["registry_no_events"] if not events else ["missing_created_date"]
 
         return result
 

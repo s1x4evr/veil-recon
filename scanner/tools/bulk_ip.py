@@ -47,6 +47,57 @@ def validate(args: list) -> list:
     return [validated_ips, False]
 
 
+def _normalize_asn(value) -> int | None:
+    """v1.2.7 (P2, аудит 40 §2.6): нормализация ASN из любого формата bgpview.
+
+    RIPE Stat и BGPView API отдают `asn` то числом, то строкой ("212913" /
+    "AS212913"); принимаем и `as_number` как альтернативное имя поля.
+    Невалидные/нулевые значения → None (не 0 — это не ASN).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip().upper()
+    if text.startswith("AS"):
+        text = text[2:].strip()
+    if text.isdigit() and int(text) > 0:
+        return int(text)
+    return None
+
+
+def _extract_bgpview_asn(r_bgp: dict) -> int | None:
+    """v1.2.7 (P2): ASN из успешного ответа bgpview во всех возможных формах.
+
+    Покрываем: плоский `asn` (число/строка), `as_number`, а также defensively
+    вложенные формы сырых апстримов — `asns[]` (RIPE Stat) и `prefixes[].asn`
+    (сырой BGPView API: объект или число). раньше `asn: null` при живом
+    bgpview означал тихую потерю ASN в агрегаторе.
+    """
+    asn = _normalize_asn(r_bgp.get("asn"))
+    if asn is not None:
+        return asn
+    asn = _normalize_asn(r_bgp.get("as_number"))
+    if asn is not None:
+        return asn
+
+    asns = r_bgp.get("asns")
+    if isinstance(asns, list):
+        for entry in asns:
+            if isinstance(entry, dict):
+                asn = _normalize_asn(entry.get("asn")) or _normalize_asn(entry.get("as_number"))
+                if asn is not None:
+                    return asn
+
+    prefixes = r_bgp.get("prefixes")
+    if isinstance(prefixes, list) and prefixes and isinstance(prefixes[0], dict):
+        inner = prefixes[0].get("asn")
+        if isinstance(inner, dict):
+            return _normalize_asn(inner.get("asn")) or _normalize_asn(inner.get("as_number"))
+        return _normalize_asn(inner)
+    return None
+
+
 def _triage_single_ip(ip: str, per_source_timeout: int = 5) -> dict:
     summary = {
         "ip": ip,
@@ -76,8 +127,17 @@ def _triage_single_ip(ip: str, per_source_timeout: int = 5) -> dict:
 
     if r_bgp.get("status") == "success":
         summary["country"] = r_bgp.get("as_country") or r_bgp.get("country_code") or "XX"
-        summary["asn"] = r_bgp.get("asn")
-        summary["as_name"] = r_bgp.get("as_name", "Unknown")
+        summary["asn"] = _extract_bgpview_asn(r_bgp)
+        summary["as_name"] = r_bgp.get("as_name") or r_bgp.get("as_description") or "Unknown"
+        if summary["asn"] is None:
+            # v1.2.7 (P2, аудит 40 §2.6): status=success без parseable ASN —
+            # не тихий asn: null, а явная отметка в sources_errors; источник
+            # считается не закрывшим свой контракт и уходит в sources_failed
+            # (это автоматически понижает CLEAN → NO_SIGNAL).
+            summary["sources_failed"].append("bgpview")
+            summary["sources_errors"]["bgpview"] = (
+                "asn_missing: bgpview returned status=success without a parseable asn"
+            )
     else:
         summary["sources_failed"].append("bgpview")
         summary["sources_errors"]["bgpview"] = str(r_bgp.get("error") or r_bgp.get("status") or "unknown")[:160]
