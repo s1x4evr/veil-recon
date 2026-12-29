@@ -494,6 +494,17 @@ def rdap(
         target: Domain name or public IPv4 address (e.g. 'example.com' or
           '1.1.1.1').
         args: Legacy argument list fallback.
+
+    Returns (contract, v1.2.7): ``events``, ``created_date``,
+    ``expiration_date``, ``last_changed``, ``registrar``, ``abuse_email``,
+    ``nameservers``. When the registry returns a response but carries no
+    registration events (``created_date: null``, seen on parts of
+    Dynadot/Verisign domains) the result stays ``status: success`` and adds
+    ``degraded: true`` + ``degraded_reasons``: ``['registry_no_events']`` when
+    ``events`` is empty, ``['missing_created_date']`` when other events exist.
+    Full answers carry ``degraded: false`` + ``degraded_reasons: []``. Never
+    read ``created_date: null`` as "domain without registration" — check
+    ``degraded`` first.
     """
     if args:
         return execute_tool("rdap", args)
@@ -700,6 +711,14 @@ def html_artifacts(
     Args:
         url: Target webpage URL or host to inspect.
         args: Legacy argument list fallback.
+
+    Returns (contract, v1.2.6+ schema, restated in v1.2.7): trackers live under
+    ``primary_anchors`` (``yandex_metrika``, ``google_analytics``, ``vk_pixel``,
+    ``telegram_channels``), CMS markers under ``cms_attribution``
+    (``meta_generator``, ``signals``, ``verdict``), and contacts/forms under
+    ``extracted_entities`` (``phones``, ``emails``, ``forms``, ``schema_org``).
+    There are NO flat top-level ``yandex_metrika``/``google_analytics`` keys —
+    reading them returns None even on pages where trackers exist.
     """
     target_url = url or (args[0] if args else None)
     if not target_url:
@@ -861,6 +880,11 @@ def shodan_ip(
     Args:
         target: IPv4 address or domain name.
         args: Legacy argument list fallback.
+
+    Returns (contract, v1.2.7): open ports are under ``open_ports`` (NOT
+    ``ports`` — that key does not exist in the response), plus ``ports_count``,
+    ``vulns`` (CVE list), ``hostnames``, ``cpes`` and ``tags``. An empty
+    ``open_ports`` list is a real "no data" signal, not a transport error.
     """
     target_val = target or (args[0] if args else None)
     if not target_val:
@@ -972,6 +996,13 @@ def virustotal(
         target: Domain name, IPv4 address, or file hash (MD5/SHA256).
         full: If True, returns full multi-engine verbose report.
         args: Legacy argument list fallback.
+
+    Returns (contract, v1.2.7): detection counts are under ``stats`` (NOT
+    ``last_analysis_stats`` — that key never appears in the response); also
+    ``priority_detections`` (priority-vendor verdicts), ``timeline``
+    (``first_seen``/``last_seen``) and, for IP targets, ``network`` (asn,
+    ``as_owner``, ``country``, ``regional_internet_registry``). Reading
+    ``last_analysis_stats`` yields null and fakes "no detections".
     """
     if args:
         return execute_tool("virustotal", args)
@@ -1423,6 +1454,14 @@ def bulk_dns(
     Args:
         domains: List of domain names to resolve (e.g. ['example.com',
           'sub.example.com']).
+
+    Returns (contract, v1.2.7): counters ``status``/``total``/``resolved``/
+    ``nxdomain``/``timed_out`` plus the per-domain results in ``records`` — a
+    dict keyed by domain, each entry ``{domain, status,
+    ips}`` with status resolved|nxdomain|blocked_nonpublic|error|timeout.
+    ``records`` is the ONLY result container; there is no separate ``results``
+    key (an empty ``results: []`` seen in old runs was a stale artifact and
+    must never be read).
     """
     return execute_tool("bulk_dns", list(domains), timeout=200.0)
 

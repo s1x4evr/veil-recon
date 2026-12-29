@@ -32,7 +32,7 @@ BASE_DIR = Path(
 # /opt/scanner/VERSION (Dockerfile), локально — лежит рядом с пакетом.
 # Единственный источник правды о номере релиза; API/MCP читают только его.
 VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
-FALLBACK_RELEASE = "1.2.6"
+FALLBACK_RELEASE = "1.2.7"
 
 
 def get_release_version() -> str:
