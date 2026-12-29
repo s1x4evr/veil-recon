@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -41,6 +42,41 @@ def get_api_key() -> str:
     if not api_key:
         raise ValidationError("URLScan API key missing. Set URLSCAN_API_KEY in environment.")
     return api_key
+
+
+# D-6 (v1.2.6): поля структурированного фильтра URLScan search API. Bare-
+# домены обёртываются в `domain:<host>` в _build_search_query, поэтому
+# «сырой» полнотекстовый поиск по тексту страницы (главная причина мусорных
+# и ложных 0-результатов в live-аудите v1.2.5) больше не используется.
+_EXPLICIT_FILTER_RE = re.compile(
+    r"^(domain|task\.domain|page\.domain|ip|net|asn|country|server|page\.[a-z]+"
+    r"|filename|title|hash|sha256|sha1|md5|url|portal|cert\.issuer|_searchbox|_query)\s*[:=]",
+    re.IGNORECASE,
+)
+
+
+def _build_search_query(target: str) -> str:
+    """D-6 (v1.2.6): структурированный фильтр для search-подкоманды.
+
+    * IPv4/IPv6 literal → ``ip:<addr>`` (URLScan поддерживает ip-фильтр);
+    * bare hostname → ``domain:<host>`` (точное доменное совпадение вместо
+      полнотекстового поиска);
+    * запрос, уже содержащий оператор/логику/пробелы (сложный запрос) →
+      передаётся как есть — поведение прежних вызовов не ломается.
+    """
+    raw = str(target).strip()
+    if not raw:
+        return raw
+    if _EXPLICIT_FILTER_RE.match(raw):
+        return raw
+    if re.search(r"\s|\"|'|\bor\b|\band\b|\bnot\b|\*", raw, re.IGNORECASE):
+        return raw
+    try:
+        ipaddress.ip_address(raw)
+        return f"ip:{raw}"
+    except ValueError:
+        pass
+    return f"domain:{raw}"
 
 
 def validate(args: list) -> list:
@@ -250,15 +286,18 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
 
     try:
         if action == "search":
+            # D-6 (v1.2.6): нормализация ДО кэш-ключа — bare-домен и его
+            # структурированный эквивалент дают один и тот же ключ.
+            search_query = _build_search_query(target)
             cache_ttl = get_tool_cache_ttl("urlscan", DEFAULT_CACHE_TTL)
-            cache_key = f"search:{target.strip().lower()}"
+            cache_key = f"search:{search_query.strip().lower()}"
 
             if not no_cache and cache_ttl > 0:
                 cached = get_cached_response("urlscan", cache_key)
                 if cached is not None:
                     return cached
 
-            search_res = _search(target, timeout)
+            search_res = _search(search_query, timeout)
             # В api_cache только успешные ответы: ошибки апстрима (status=error)
             # и "rejected" (квота) не кэшируются.
             if cache_ttl > 0 and search_res.get("status") == "success":

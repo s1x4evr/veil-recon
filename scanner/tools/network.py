@@ -47,21 +47,32 @@ DEFAULT_CONNECT_TIMEOUT = 4.0
 
 # v1.2.5 (P1, живой аудит VPS): на профилях с Cloudflare WARP прокси
 # отвечает синтетическим SYN-ACK (~57 мс) даже на закрытый/filtered порт —
-# одного create_connection() недостаточно. После коннекта читаем 1 байт
-# (короткий бюджет): баннер ⇒ реальный open; EOF/RST ⇒ прокси-отказ;
+# одного create_connection() недостаточно. После коннекта читаем 1 байт:
+# баннер ⇒ реальный open; EOF/RST ⇒ прокси-отказ;
 # молчание ⇒ decoy-probe для детекции прозрачного SYN-прокси.
-POST_CONNECT_READ_TIMEOUT = 0.6
+#
+# v1.2.6 (D-1, живой аудит VPS): 0.6s слишком короткий бюджет для
+# трансатлантического SSH через WARP — scanme.nmap.org:22 не успевал
+# прислать баннер после локального SYN-ACK и проваливался в decoy
+# (not_testable). Читаем целевой порт 2.0s (уСПЕВАЮТ баннерные SSH/SMTP/FTP
+# через WARP), decoy-порт остаётся быстрым 0.6s, чтобы decoy-проверка не
+# замедляла работу.
+POST_CONNECT_READ_TIMEOUT = 2.0
+DECOY_READ_TIMEOUT = 0.6
 
 
-def _read_after_connect(sock) -> str:
+def _read_after_connect(sock, read_timeout: float = POST_CONNECT_READ_TIMEOUT) -> str:
     """v1.2.5: post-connect верификация — ``recv(1)`` с коротким таймаутом.
 
     Возвращает ``"banner"`` (реальный сервис отдал байты), ``"eof"``
     (соединение закрыто сразу после handshake — прокси-отказ) или
     ``"timeout"`` (тихий open-порт либо WARP/SYN-прокси на filtered-хосте).
+
+    v1.2.6 (D-1): бюджет чтения задаётся аргументом — целевой порт получает
+    ``POST_CONNECT_READ_TIMEOUT``, decoy — короткий ``DECOY_READ_TIMEOUT``.
     """
     try:
-        sock.settimeout(POST_CONNECT_READ_TIMEOUT)
+        sock.settimeout(read_timeout)
         chunk = sock.recv(1)
     except TimeoutError:
         return "timeout"
@@ -87,7 +98,8 @@ def _decoy_probe(host_ip: str, port: int, connect_timeout: float) -> str:
     except OSError:
         return "clean"
     with sock:
-        verdict = _read_after_connect(sock)
+        # D-1 (v1.2.6): decoy остаётся быстрым — короткий бюджет чтения.
+        verdict = _read_after_connect(sock, read_timeout=DECOY_READ_TIMEOUT)
     if verdict == "timeout":
         return "syn_proxy"
     return "clean"

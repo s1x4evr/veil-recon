@@ -332,6 +332,11 @@ def scanner_health() -> str:
     """Check whether the internal Scanner API is alive.
 
     Lightweight diagnostic operation.
+
+    Returns the API health payload, including the veil-recon release label:
+    ``version`` is the API contract version ("2.0"), while ``release`` is the
+    project release read from scanner/VERSION (e.g. "1.2.6") and
+    ``build_commit`` is the image build commit when provided at build time.
     """
     result = _request("GET", "/health")
     return json.dumps(result, ensure_ascii=False)
@@ -400,8 +405,12 @@ def dns(
 
     Args:
         target: Hostname to resolve or IPv4 address for PTR lookup.
-        record_type: Record type: 'A', 'AAAA', 'MX', 'TXT', 'NS', 'CNAME', 'SOA',
-          or 'PTR'.
+        record_type: DNS record type to query. Allowed values: 'A', 'AAAA',
+          'MX', 'TXT', 'NS', 'CNAME', 'SOA', 'PTR', 'CAA', 'SRV'
+          (case-insensitive; defaults to 'A'). IP targets accept 'PTR' only.
+          An unknown record_type is rejected with a validation error listing
+          the allowed types — it is never silently downgraded to 'A'
+          (v1.2.6, D-4).
         args: Legacy argument list fallback (e.g. ['example.com', 'MX'] or
           ['1.1.1.1', 'PTR']).
     """
@@ -983,7 +992,9 @@ def otx(
 
     Args:
         target: Domain name or IPv4 address to inspect.
-        section: Type of target ('domain', 'ip', or 'auto' for auto-detection).
+        section: Target section hint: 'ip', 'domain', or 'auto' (default —
+          auto-detection from the target shape). Unknown values are rejected
+          by the backend validation.
     """
     args = [section, target] if section != "auto" else [target]
     return execute_tool("otx", args)
@@ -998,8 +1009,10 @@ def urlscan(
     """Search or submit URLs to URLScan.io for threat triage, DOM and network inspection.
 
     Args:
-        query_or_url: Target query (e.g. 'page.domain:example.com') or URL to
-          submit.
+        query_or_url: For search — a bare domain (e.g. 'example.com'), an
+          IPv4 address, or an explicit URLScan filter like 'page.domain:x'
+          (v1.2.6: bare domains are wrapped into the structured 'domain:'
+          filter automatically). For submit — the target URL.
         action: 'auto' (detects search vs submit), 'search', or 'submit'.
         args: Legacy argument list fallback.
     """
@@ -1526,6 +1539,11 @@ def subfinder(args: list[str] | None = None) -> str:
 
     Returns a job_id immediately without blocking the scanner process.
     Poll results using: subfinder_status <job_id> or job_status <job_id>.
+
+    Args:
+        args: Positional list with exactly one element — the target domain
+          (e.g. ['example.com']). The domain is validated; no protocol scheme,
+          path, or port is accepted.
     """
     return execute_tool("subfinder", args, timeout=60.0)
 
@@ -1608,6 +1626,14 @@ def naabu(args: list[str] | None = None) -> str:
 
     Returns a job_id immediately. Check results using: job_status <job_id> or
     naabu_status <job_id>.
+
+    Args:
+        args: Positional list [target] or [target, ports]. `target` is an
+          IPv4 address or hostname (scheme/path/port are stripped). The
+          optional second element is either a built-in profile name
+          ('quick' (default), 'standard', 'extended', 'web', 'databases',
+          'network_mgmt', 'full') or a custom port specification such as
+          '80', '80,443', '8000-8080', or 'u:53,u:123'.
     """
     return execute_tool("naabu", args or [], timeout=60.0)
 

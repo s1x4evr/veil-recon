@@ -341,6 +341,10 @@ COPY scanner_mcp /opt/scanner/scanner_mcp
 COPY docker-compose.yml /opt/scanner/docker-compose.yml
 COPY .env.example /opt/scanner/.env.example
 
+# v1.2.6 (D-0): релизная метка для /health и MCP scanner_health.
+# Единый источник правды о версии — файл VERSION в корне scanner/.
+COPY VERSION /opt/scanner/VERSION
+
 
 # ------------------------------------------------------------
 # Bulletproof Tool verification
