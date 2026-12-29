@@ -901,6 +901,14 @@ def hackertarget_reverse(
     Args:
         target: IPv4 address or domain name.
         args: Legacy argument list fallback.
+
+    Response contract: the domain list field is `co_hosted_domains` (list of
+    lowercase hostnames), plus `count`, `is_shared_hosting`, `ip`,
+    `target_query`, `source: "hackertarget"`. The upstream HackerTarget API
+    returns plain-text lines (no JSON fields), so the field name is defined
+    by this wrapper; there is no `domains` alias. The upstream quota error
+    ("API count exceeded") surfaces as {"status": "error", "error": ...};
+    the API does not return numeric quota metadata.
     """
     target_val = target or (args[0] if args else None)
     if not target_val:
@@ -1325,6 +1333,14 @@ def wayback_osint(
         fetch_snapshots: Download up to N most recent unique HTML/JS/text snapshots (hard cap 0..5, default 0); 15s per snapshot, same-host redirects only.
         match_prefix: True -> matchType=prefix (subdomains+paths), False -> matchType=domain.
         args: Legacy argument list fallback: [domain, limit, fetch_snapshots, match_prefix].
+
+    Upstream errors are returned in structured form, never as a raw status
+    string: {"status": "error", "code": "upstream_http_503" | "upstream_transport_error"
+    | "empty_cdx_response" | "malformed_cdx_response" | "snapshot_fetch_failed",
+    "degraded": bool, "error": ...}. `degraded` is true when the no-collapse
+    fallback channel was used (or would apply: 429/503/timeouts/transport);
+    a rejected request (400/404) has degraded=false. A successful degraded
+    fetch (no-collapse fallback) carries "degraded": true in metadata.
     """
     if args:
         # Batch 13A.5: 120s = худший бюджет CDX-цепочки (12+4+22+5+22 = 65s)
@@ -1611,17 +1627,26 @@ def ffuf_status(
 
 
 @mcp.tool()
-def subfinder(args: list[str] | None = None) -> str:
+def subfinder(
+    domain: str | None = None,
+    args: list[str] | None = None,
+) -> str:
     """Asynchronous passive subdomain enumeration (Subfinder + Findomain).
 
     Returns a job_id immediately without blocking the scanner process.
     Poll results using: subfinder_status <job_id> or job_status <job_id>.
 
     Args:
-        args: Positional list with exactly one element — the target domain
-          (e.g. ['example.com']). The domain is validated; no protocol scheme,
-          path, or port is accepted.
+        domain: Target domain (e.g. 'example.com'). The domain is validated;
+          no protocol scheme, path, or port is accepted.
+        args: Legacy positional list with exactly one element — the target
+          domain (e.g. ['example.com']). Kept for backward compatibility;
+          takes precedence only when 'domain' is not set.
     """
+    if domain:
+        return execute_tool("subfinder", [str(domain).strip()], timeout=60.0)
+    if not args:
+        raise ValueError("Parameter 'domain' is required (e.g. 'example.com').")
     return execute_tool("subfinder", args, timeout=60.0)
 
 

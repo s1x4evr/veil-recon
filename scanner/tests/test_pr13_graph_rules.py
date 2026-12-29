@@ -226,7 +226,9 @@ def test_relation_match(graph_db):
     assert finding["rule_id"] == "exposed-sensitive-port"
     assert finding["severity"] == "high"
     assert {"kind": "ip", "value": "203.0.113.10"} in finding["matched_entities"]
-    assert {"kind": "port", "value": "3389"} in finding["matched_entities"]
+    # r3-fix: голый порт "3389" при upsert привязывается к хосту-src —
+    # канонический формат "<host>:<port>" (правило матчит его по tail порта).
+    assert {"kind": "port", "value": "203.0.113.10:3389"} in finding["matched_entities"]
     assert finding["evidence"]["confidence"] == "confirmed"
 
 
@@ -324,7 +326,8 @@ def test_path_match_two_hop(graph_db):
         assert [entity["value"] for entity in finding["matched_entities"]] == [
             finding["matched_entities"][0]["value"],
             "203.0.113.10",
-            "445",
+            # r3-fix: порт хранится в каноническом формате "<host>:<port>".
+            "203.0.113.10:445",
         ]
 
 
@@ -529,7 +532,8 @@ def test_target_filter_returns_only_relevant(graph_db):
     finding = res["findings"][0]
     assert finding["rule_id"] == "domain-to-sensitive-port"
     values = {entity["value"] for entity in finding["matched_entities"]}
-    assert values == {"other.org", "203.0.113.11", "3389"}
+    # r3-fix: порт канонически привязан к хосту ("<host>:<port>").
+    assert values == {"other.org", "203.0.113.11", "203.0.113.11:3389"}
     assert "example.com" not in values
     assert "203.0.113.10" not in values
 

@@ -383,7 +383,8 @@ def test_pr12_graph_subgraph_two_hops(isolated_db, tmp_path, monkeypatch):
     assert len(graph["nodes"]) == 3
     assert len(graph["edges"]) == 2
     values = {n["value"] for n in graph["nodes"]}
-    assert {"example.com", "93.184.216.1", "3389"} <= values
+    # r3-fix: порт хранится в каноническом формате "<host>:<port>".
+    assert {"example.com", "93.184.216.1", "93.184.216.1:3389"} <= values
     rel_types = {e["rel_type"] for e in graph["edges"]}
     assert rel_types == {"resolves_to", "exposes_port"}
 

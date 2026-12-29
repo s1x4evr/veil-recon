@@ -799,6 +799,301 @@ def maintain_graph(
 
 
 # ============================================================
+# Одноразовая миграция легаси-узлов port -> канонический "<host>:<port>"
+# ============================================================
+
+# Типы рёбер, которые привязываются к портам и мигрируются (см. Batch 20B/r3-fix:
+# exposes_port host->port, runs_service port->service, serves_cert port->cert).
+MIGRATION_REL_TYPES = frozenset({"exposes_port", "runs_service", "serves_cert"})
+
+
+def _ensure_canonical_port_entity(
+    conn: sqlite3.Connection,
+    canonical_value: str,
+    legacy_row: sqlite3.Row,
+) -> int:
+    """Гарантирует существование канонического port-узла ``"<host>:<port>"``.
+
+    Безопасный merge с уже существующим узлом: meta легаси-узла сливается
+    (существующие ключи приоритетнее), ``last_seen`` — максимум.
+    """
+    row = conn.execute(
+        "SELECT id, meta_json, last_seen FROM entities WHERE kind = 'port' AND value = ?",
+        (canonical_value,),
+    ).fetchone()
+    legacy_meta = _load_meta(legacy_row["meta_json"])
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO entities (kind, value, first_seen, last_seen, meta_json) VALUES ('port', ?, ?, ?, ?)",
+            (canonical_value, legacy_row["first_seen"], legacy_row["last_seen"], _dump_meta(legacy_meta)),
+        )
+        return _insert_id(cur)
+    merged = dict(legacy_meta)
+    merged.update(_load_meta(row["meta_json"]))
+    conn.execute(
+        "UPDATE entities SET last_seen = ?, meta_json = ? WHERE id = ?",
+        (max(row["last_seen"], legacy_row["last_seen"]), _dump_meta(merged), row["id"]),
+    )
+    return int(row["id"])
+
+
+def _merge_relation_into_existing(
+    conn: sqlite3.Connection,
+    existing: sqlite3.Row,
+    rel: sqlite3.Row,
+    stats: dict,
+    delete_source_id: int | None,
+) -> None:
+    """Сливает легаси-ребро в уже существующее идентичное ребро.
+
+    Merge: ``seen_count`` суммируется, meta сливается (существующие ключи
+    приоритетнее), ``first_seen``/``last_seen`` — минимум/максимум; наблюдения
+    ``run_observations`` переезжают на выжившее ребро, дубли (тот же run уже
+    наблюдал каноническое ребро) отбрасываются. ``delete_source_id`` — id
+    легаси-ребра, которое удаляется после переноса наблюдений (None — если
+    исходная строка уже не существует, например её занял первый рёбайнд).
+    """
+    merged_meta = _load_meta(rel["meta_json"])
+    merged_meta.update(_load_meta(existing["meta_json"]))
+    conn.execute(
+        "UPDATE relations SET seen_count = seen_count + ?, "
+        "first_seen = MIN(first_seen, ?), last_seen = MAX(last_seen, ?), meta_json = ? WHERE id = ?",
+        (rel["seen_count"], rel["first_seen"], rel["last_seen"], _dump_meta(merged_meta), existing["id"]),
+    )
+    # Дедупликация наблюдений: run, уже имевший наблюдение канонического ребра,
+    # не получает второй записи (PK (run_id, relation_id)).
+    if delete_source_id is not None:
+        conn.execute(
+            "DELETE FROM run_observations WHERE relation_id = ? AND run_id IN "
+            "(SELECT run_id FROM run_observations WHERE relation_id = ?)",
+            (int(existing["id"]), int(delete_source_id)),
+        )
+        conn.execute(
+            "UPDATE run_observations SET relation_id = ? WHERE relation_id = ?",
+            (int(existing["id"]), int(delete_source_id)),
+        )
+        conn.execute("DELETE FROM relations WHERE id = ?", (int(delete_source_id),))
+    stats["relations_merged"] += 1
+
+
+def _rebind_relation(
+    conn: sqlite3.Connection,
+    rel: sqlite3.Row,
+    new_src_id: int,
+    new_dst_id: int,
+    stats: dict,
+) -> None:
+    """Перепривязывает легаси-ребро к каноническим концам (in-place).
+
+    Идентичного ребра нет — ``UPDATE`` концов (id ребра сохраняется, поэтому
+    ``run_observations`` продолжают на него ссылаться); идентичное ребро уже
+    есть — merge через ``_merge_relation_into_existing`` с удалением легаси-строки.
+    """
+    existing = conn.execute(
+        "SELECT id, meta_json FROM relations WHERE src_id = ? AND rel_type = ? AND dst_id = ?",
+        (new_src_id, rel["rel_type"], new_dst_id),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            "UPDATE relations SET src_id = ?, dst_id = ? WHERE id = ?",
+            (new_src_id, new_dst_id, rel["id"]),
+        )
+        stats["relations_rebound"] += 1
+        return
+    _merge_relation_into_existing(conn, existing, rel, stats, delete_source_id=int(rel["id"]))
+
+
+def _clone_relation_for_host(
+    conn: sqlite3.Connection,
+    rel: sqlite3.Row,
+    new_src_id: int,
+    new_dst_id: int,
+    stats: dict,
+) -> None:
+    """Дублирует легаси-ребро для ДОПОЛНИТЕЛЬНОГО хоста того же порта.
+
+    Исходная строка ребра уже занята первым рёбаиндом (или смержена и удалена),
+    поэтому копия вставляется новой строкой со свежим ``seen_count=1`` (это
+    отдельное наблюдение на этом хосте); при совпадении с существующим ребром —
+    merge без удаления исходной строки.
+    """
+    existing = conn.execute(
+        "SELECT id, meta_json FROM relations WHERE src_id = ? AND rel_type = ? AND dst_id = ?",
+        (new_src_id, rel["rel_type"], new_dst_id),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO relations (src_id, rel_type, dst_id, source_tool, confidence, "
+            " first_seen, last_seen, seen_count, meta_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                new_src_id,
+                rel["rel_type"],
+                new_dst_id,
+                rel["source_tool"],
+                rel["confidence"],
+                rel["first_seen"],
+                rel["last_seen"],
+                rel["meta_json"],
+            ),
+        )
+        stats["relations_rebound"] += 1
+        return
+    _merge_relation_into_existing(conn, existing, rel, stats, delete_source_id=None)
+
+
+def migrate_legacy_port_nodes(
+    db_path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Одноразовая миграция легаси-узлов ``kind='port'`` без формата ``"<host>:<port>"``.
+
+    До Batch 20B/r3-fix авто-ингест (naabu/httpx) писал голые номера портов
+    (``"443"``), из-за чего один узел порта связывал разные хосты на depth=2.
+    Миграция:
+
+    * находит узлы ``port`` с числовым голым значением (не ``"<host>:<port>"``);
+    * определяет хост(ы) порта из ``meta.host``/``meta.ip`` узла и из ``src``
+      рёбер ``exposes_port`` этого порта;
+    * перепривязывает рёбра ``exposes_port`` / ``runs_service`` / ``serves_cert``
+      к каноническому ``"<host>:<port>"`` (merge ``seen_count``/meta при дублях,
+      наблюдения ``run_observations`` переезжают за ребром);
+    * удаляет осиротевшие голые port-узлы (без оставшихся рёбер).
+
+    Голый порт без единого известного хоста (ни meta, ни ``exposes_port``) не
+    трогается и попадает в ``nodes_unresolved`` — угадывать хост миграция не
+    может. Нечисловые ноканонические значения (не ``isdigit()``) тоже пропускаются
+    (``nodes_skipped_nonnumeric``). Итерация повторного запуска — no-op.
+
+    ``dry_run=True`` выполняет весь расчёт в транзакции и откатывает её (БД не
+    изменяется). Возвращает счётчики миграции.
+    """
+    path = _db_path(db_path)
+    init_db(path)
+    stats: dict = {
+        "status": "success",
+        "dry_run": bool(dry_run),
+        "legacy_port_nodes": 0,
+        "canonical_targets": 0,
+        "relations_rebound": 0,
+        "relations_merged": 0,
+        "nodes_deleted": 0,
+        "nodes_unresolved": 0,
+        "nodes_skipped_nonnumeric": 0,
+    }
+
+    conn = _connect(path)
+    try:
+        legacy_rows = [
+            row
+            for row in conn.execute("SELECT * FROM entities WHERE kind = 'port'").fetchall()
+            if not _looks_like_host_port(row["value"])
+        ]
+        numeric_rows = [row for row in legacy_rows if row["value"].isdigit()]
+        stats["legacy_port_nodes"] = len(numeric_rows)
+        stats["nodes_skipped_nonnumeric"] = len(legacy_rows) - len(numeric_rows)
+
+        # Хост(ы) каждого голого порта: meta.host/meta.ip + src рёбер exposes_port.
+        hosts_by_port: dict[str, set[str]] = {}
+        for row in numeric_rows:
+            hosts = hosts_by_port.setdefault(row["value"], set())
+            meta = _load_meta(row["meta_json"])
+            for key in ("host", "ip"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    hosts.add(val.strip().lower())
+        # Статический параметризованный запрос на каждый порт (без динамики в SQL):
+        # хосты порта — src рёбер exposes_port с этим голым значением.
+        for row in numeric_rows:
+            host_rows = conn.execute(
+                "SELECT e.value AS host_value "
+                "FROM relations r "
+                "JOIN entities p ON p.id = r.dst_id "
+                "JOIN entities e ON e.id = r.src_id "
+                "WHERE r.rel_type = 'exposes_port' AND p.kind = 'port' AND p.value = ?",
+                (row["value"],),
+            ).fetchall()
+            for host_row in host_rows:
+                hosts_by_port.setdefault(row["value"], set()).add(host_row["host_value"])
+
+        for legacy in numeric_rows:
+            port = legacy["value"]
+            legacy_id = int(legacy["id"])
+            hosts = sorted(hosts_by_port.get(port, set()))
+            unresolved = False
+            legacy_edges = conn.execute(
+                "SELECT r.*, s.kind AS src_kind, s.value AS src_value, "
+                "d.kind AS dst_kind, d.value AS dst_value "
+                "FROM relations r "
+                "JOIN entities s ON s.id = r.src_id "
+                "JOIN entities d ON d.id = r.dst_id "
+                "WHERE r.src_id = ? OR r.dst_id = ? ORDER BY r.id",
+                (legacy_id, legacy_id),
+            ).fetchall()
+            for rel in legacy_edges:
+                if rel["rel_type"] not in MIGRATION_REL_TYPES:
+                    continue  # посторонние рёбра не мигрируем — узел не осиротеет
+                if rel["rel_type"] == "exposes_port":
+                    # Каноническое направление: host(src) -> port(dst).
+                    if int(rel["dst_id"]) != legacy_id:
+                        unresolved = True
+                        continue
+                    canonical = _bind_port_value("port", port, str(rel["src_value"]))
+                    if canonical == port:
+                        unresolved = True
+                        continue
+                    dst_id = _ensure_canonical_port_entity(conn, canonical, legacy)
+                    stats["canonical_targets"] += 1
+                    _rebind_relation(conn, rel, int(rel["src_id"]), dst_id, stats)
+                    continue
+                # runs_service / serves_cert: канонический источник — порт.
+                # Хостов может быть несколько (общий голый "443" на двух
+                # хостах): первое ребро рёбаимится in-place, остальные хосты
+                # получают дубли — иначе повторный UPDATE перезаписал бы
+                # уже привязанное ребро вместо дедуплицируемого дубля.
+                if int(rel["src_id"]) != legacy_id or not hosts:
+                    unresolved = True
+                    continue
+                rebound = False
+                for host in hosts:
+                    canonical = _bind_port_value("port", port, host)
+                    if canonical == port:
+                        unresolved = True
+                        continue
+                    src_id = _ensure_canonical_port_entity(conn, canonical, legacy)
+                    stats["canonical_targets"] += 1
+                    if not rebound:
+                        _rebind_relation(conn, rel, src_id, int(rel["dst_id"]), stats)
+                        rebound = True
+                    else:
+                        _clone_relation_for_host(conn, rel, src_id, int(rel["dst_id"]), stats)
+
+            remaining = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM relations WHERE src_id = ? OR dst_id = ?",
+                    (legacy_id, legacy_id),
+                ).fetchone()["c"]
+            )
+            if remaining == 0:
+                conn.execute("DELETE FROM entities WHERE id = ?", (legacy_id,))
+                stats["nodes_deleted"] += 1
+            elif unresolved:
+                stats["nodes_unresolved"] += 1
+
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return stats
+
+
+# ============================================================
 # graph_query core
 # ============================================================
 

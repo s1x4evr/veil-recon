@@ -185,6 +185,7 @@ def _parse_cdx_rows(raw: bytes) -> list[dict]:
         if not isinstance(item, list) or len(item) < 3:
             continue
         if col_index is not None:
+
             def _cell(name: str, cells: list = item) -> str:
                 idx = col_index.get(name)
                 return str(cells[idx]).strip() if idx is not None and idx < len(cells) else ""
@@ -439,10 +440,19 @@ def _fetch_cdx_bytes(cdx_url: str, no_collapse_url: str, timeout: int, attempts:
     return body, "http"
 
 
-def _upstream_error(prefix: str, exc: Exception) -> dict:
-    """Честная ошибка апстрима: пустой `historical_urls`, без ложного clean."""
+def _upstream_error(prefix: str, exc: Exception, *, code: str = "upstream_error", degraded: bool = True) -> dict:
+    """Честная ошибка апстрима: пустой `historical_urls`, без ложного clean.
+
+    Структурированный контракт (релизный патч): `code` — машинночитаемый код
+    (`upstream_http_<n>`, `upstream_transport_error`, `empty_cdx_response`),
+    `degraded` — был ли использован (или доступен) фоллбэк-канал без collapse:
+    True для 429/503/таймаутов/транспорта, False для отклонённого запроса
+    (напр. 400/404), где канал исправен и деградация бессмысленна.
+    """
     return {
         "status": "error",
+        "code": code,
+        "degraded": degraded,
         "target": prefix,
         "historical_urls": [],
         "error": f"Wayback upstream request failed: {type(exc).__name__}: {exc}",
@@ -472,6 +482,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
         return _upstream_error(
             hostname,
             RuntimeError(f"HTTP {exc.code}: {exc.reason} while requesting CDX ({exc.url}); attempts={cdx_attempts}"),
+            code=f"upstream_http_{exc.code}",
+            degraded=exc.code in CDX_DEGRADE_HTTP_CODES,
         )
     except Exception as exc:
         return _upstream_error(
@@ -481,19 +493,28 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
                 f"({cdx_url}; no-collapse fallback {no_collapse_url}); "
                 f"attempts={cdx_attempts}: {exc}"
             ),
+            code="upstream_transport_error",
+            degraded=True,
         )
     cdx_fallback = any(a.get("collapse") is False and a.get("outcome") == "success" for a in cdx_attempts)
 
     # Пустое тело при 200 — деградация апстрима, а не "архив пуст": честная
     # ошибка вместо тихого ложного негатива total: 0.
     if not raw_body.strip():
-        return _upstream_error(hostname, RuntimeError(f"Empty CDX response body from {cdx_url}"))
+        return _upstream_error(
+            hostname,
+            RuntimeError(f"Empty CDX response body from {cdx_url}"),
+            code="empty_cdx_response",
+            degraded=True,
+        )
 
     try:
         rows = _parse_cdx_rows(raw_body)
     except (ValueError, json.JSONDecodeError) as exc:
         return {
             "status": "error",
+            "code": "malformed_cdx_response",
+            "degraded": False,
             "target": hostname,
             "historical_urls": [],
             "error": f"Malformed CDX response from upstream: {exc}",
@@ -529,6 +550,9 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     result["cdx_attempts"] = cdx_attempts
     if cdx_fallback:
         result["cdx_fallback_no_collapse"] = True
+        # Прозрачная деградация: индекс получен без collapse=urlkey — объём
+        # выборки может быть неполным (аппстрим в перегрузе).
+        result["degraded"] = True
     if cdx_scheme == "http":
         # Прозрачно: канал CDX пошёл по plain HTTP (фоллбэк при сбое https).
         result["cdx_transport_scheme"] = "http"
@@ -619,6 +643,8 @@ def execute(args: list, timeout: int = DEFAULT_TIMEOUT) -> dict:
     # Ложный clean запрещён: если ни один снимок не выгрузился — это ошибка апстрима.
     if not snapshots and errors:
         result["status"] = "error"
+        result["code"] = "snapshot_fetch_failed"
+        result["degraded"] = True
         result["error"] = f"Wayback snapshot fetch failed ({len(errors)} of {len(targets)} attempted): {errors[0]}"
 
     return result
