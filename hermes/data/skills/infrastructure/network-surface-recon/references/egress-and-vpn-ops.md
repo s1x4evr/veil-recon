@@ -23,11 +23,11 @@
 5. `dns_lookup("example.com")` — DNS resolution through the tunnel's resolver.
 
 ### 1.3 Recovery sequence
-1. `gateway_profiles()` — enumerate available profiles and their status.
-2. `gateway_switch(profile="<profile_name>")` — switch to a different profile (different exit IP / region).
+1. `gateway_profiles()` — enumerate available profiles and their status (`healthy` / `degraded` / `failed` / `inactive` / `stale` / `untested`).
+2. `gateway_switch(profile="<profile_name>")` — switch to a different profile (different exit IP / region). On failure the gateway auto-rolls back to the previous working profile; the 503 response reports `rolled_back` / `restored_profile`.
 3. Re-run the diagnostic battery (steps 1–5 above).
-4. If all profiles fail: `gateway_recover()` — restarts the WARP tunnel inside the gateway container.
-5. If recovery fails: `docker restart vpn-gateway` (host-side, requires operator action — not an MCP tool).
+4. If all profiles fail: `gateway_rotate()` — cycles through the remaining WARP-class candidates (the daemon never auto-falls back to no_WARP profiles).
+5. If rotation fails too: `docker restart vpn-gateway` (host-side, requires operator action — not an MCP tool).
 
 ### 1.4 WARP exit IP classification
 When WARP is active, the exit IP belongs to Cloudflare's edge plane (`AS13335`), not to the VPS provider.
@@ -93,6 +93,6 @@ Parse the `warp=` line:
 - Legitimate test targets (`scanme.nmap.org`, `1.1.1.1`, `badssl.com`) may be scanned without the WARP-off window, but still from the VPS for consistency.
 
 ## Gotchas
-- `warp=off` in the trace right after a switch usually means the tunnel reconnected without WARP — run `gateway_recover()`, then re-verify.
+- `warp=off` in the trace right after a switch usually means the tunnel reconnected without WARP — `gateway_switch()` back to the same profile (validate → re-probe), and if that fails `gateway_rotate()` to a different WARP profile; then re-verify via `gateway_status()` (`warp_status` field).
 - A Cloudflare-range exit IP alone does not prove WARP: a bare profile whose VPS is hosted at a Cloudflare-adjacent provider can confuse naive checks — confirm with the `warp=` field.
 - Rotating exits mid-scan changes geo signals (`ipinfo location`); note the exit used for every finding so results stay comparable.

@@ -546,6 +546,12 @@ def gateway_switch(
 ) -> str:
     """Switch the VPN gateway to a specific AmneziaWG configuration file.
 
+    NO_WARP-class profiles (name matches no[_-]?warp, case-insensitive) disable WARP
+    masking: the confirmation message carries an explicit NO_WARP warning, and only
+    after operator confirmation the request is sent with allow_no_warp=true.
+    On failure the gateway auto-rolls back to the previous profile; the 503 response
+    includes rolled_back and restored_profile fields.
+
     Args:
         profile: Configuration filename from gateway_profiles (e.g. '02_de.conf').
         confirm_token: Single-use operator token (CNF-...) when confirmation is required.
@@ -575,7 +581,12 @@ def gateway_rotate(
 
 @mcp.tool()
 def gateway_check() -> str:
-    """Force an immediate live connectivity and handshake probe on the active VPN tunnel."""
+    """Force an immediate live connectivity and handshake probe on the active VPN tunnel.
+
+    Follows the same FAIL_THRESHOLD semantics as the watchdog: a single failure does
+    not mark the gateway unhealthy; reaching the threshold triggers auto-failover.
+    Returns 409 while a switch/rotate operation is in progress.
+    """
     return execute_tool("vpn_ctl", ["check"])
 
 

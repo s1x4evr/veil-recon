@@ -127,4 +127,4 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18081/mcp
 | Нет маршрута по умолчанию в `scanner` | Проверить `vpn-gateway`: `docker exec vpn-gateway wg show`; затем `docker restart scanner` |
 | MCP недоступен (`curl` ≠ 406) | `docker logs scanner --tail 30` — MCP-процесс мог упасть; `docker restart scanner` |
 | Сеть не `internal` | Пересоздать сети: `bash bootstrap-networks.sh --recreate` (идемпотентно, на хосте ВМ) |
-| Профиль шлюза не переключается | `docker exec vpn-gateway vpnctl status`; `gateway_recover()` через MCP |
+| Профиль шлюза не переключается | `docker exec vpn-gateway vpnctl status`; `gateway_rotate()` через MCP (или `gateway_switch()` с авто-rollback) |

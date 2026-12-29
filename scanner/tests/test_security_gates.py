@@ -167,6 +167,92 @@ def test_vpn_ctl_requires_api_token_and_confirmation_for_mutations(tmp_path: Pat
             vpn_ctl.validate(["switch", "01_exit_warp.conf", "--confirm-token", token])
 
 
+def test_vpn_ctl_no_warp_confirmation_message_has_warning(tmp_path: Path, monkeypatch):
+    """Этап 3 (C2): switch на NO_WARP-профиль обязан нести явное предупреждение NO_WARP."""
+    monkeypatch.setattr(vpn_ctl, "VPN_API_TOKEN", "test-secret-token")
+    mgr = ConfirmationManager(ttl=300, db_path=tmp_path / "vpn_nowarp_msg.db")
+    with patch.object(vpn_ctl, "confirmation_manager", mgr):
+        with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info:
+            vpn_ctl.validate(["switch", "awg_swe_no_WARP.conf"])
+        msg = str(exc_info.value)
+        assert "NO_WARP" in msg
+        assert "DISABLED" in msg
+
+        # Обычный WARP-профиль — без NO_WARP-предупреждения
+        with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info2:
+            vpn_ctl.validate(["switch", "01_awg_fr.conf"])
+        assert "NO_WARP" not in str(exc_info2.value)
+
+        # no-warp в любом регистре/разделителе тоже ловится
+        for name in ("awg_no_warp.conf", "awg-no-warp.conf", "03_NOWARP_eu.conf"):
+            with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info3:
+                vpn_ctl.validate(["switch", name])
+            assert "NO_WARP" in str(exc_info3.value)
+
+
+def test_vpn_ctl_no_warp_token_bound_to_profile_and_intent(tmp_path: Path, monkeypatch):
+    """Этап 3 (C2): токен подтверждения привязан и к имени профиля, и к намерению allow_no_warp."""
+    monkeypatch.setattr(vpn_ctl, "VPN_API_TOKEN", "test-secret-token")
+    mgr = ConfirmationManager(ttl=300, db_path=tmp_path / "vpn_nowarp_bind.db")
+    with patch.object(vpn_ctl, "confirmation_manager", mgr):
+        with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info:
+            vpn_ctl.validate(["switch", "awg_swe_no_WARP.conf"])
+        token = exc_info.value.token
+
+        # Токен для no_WARP НЕ подтверждает switch на WARP-профиль (другой action_hash)
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            vpn_ctl.validate(["switch", "01_awg_fr.conf", "--confirm-token", token])
+
+        # Токен для WARP-профиля НЕ подтверждает switch на no_WARP-профиль
+        with pytest.raises(vpn_ctl.ConfirmationRequired) as exc_info2:
+            vpn_ctl.validate(["switch", "01_awg_fr.conf"])
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            vpn_ctl.validate(["switch", "awg_swe_no_WARP.conf", "--confirm-token", exc_info2.value.token])
+
+        # Подтверждённый токен работает ровно для своего профиля и однократно
+        assert vpn_ctl.validate(["switch", "awg_swe_no_WARP.conf", "--confirm-token", token]) == [
+            "switch",
+            "awg_swe_no_WARP.conf",
+        ]
+        with pytest.raises(ValidationError, match="Invalid or expired"):
+            vpn_ctl.validate(["switch", "awg_swe_no_WARP.conf", "--confirm-token", token])
+
+
+def test_vpn_ctl_execute_sends_allow_no_warp_only_for_no_warp_profiles(tmp_path: Path, monkeypatch):
+    """Этап 3 (C2): в POST /switch уходит allow_no_warp=true только для NO_WARP-профилей."""
+    monkeypatch.setattr(vpn_ctl, "VPN_API_TOKEN", "test-secret-token")
+    captured: list = []
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):  # noqa: ARG002
+            return b'{"healthy": true}'
+
+    def fake_urlopen(req, timeout=None):  # noqa: ARG001
+        captured.append(req)
+        return FakeResp()
+
+    monkeypatch.setattr(vpn_ctl.urllib.request, "urlopen", fake_urlopen)
+
+    res = vpn_ctl.execute(["switch", "awg_swe_no_WARP.conf"])
+    assert res["returncode"] == 0
+    payload = json.loads(captured[0].data)
+    assert payload == {"profile": "awg_swe_no_WARP.conf", "allow_no_warp": True}
+
+    vpn_ctl.execute(["switch", "01_awg_fr.conf"])
+    payload = json.loads(captured[1].data)
+    assert payload == {"profile": "01_awg_fr.conf", "allow_no_warp": False}
+
+    # rotate не несёт profile/allow_no_warp
+    vpn_ctl.execute(["rotate"])
+    assert captured[2].data is None
+
+
 # ==============================================================================
 # 2. USQL Password Redaction, Gitleaks Redaction & Job Retention
 # ==============================================================================

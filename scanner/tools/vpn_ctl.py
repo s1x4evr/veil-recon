@@ -21,6 +21,14 @@ VPN_API_TOKEN = os.getenv("VPN_API_TOKEN", "").strip()
 ALLOWED_ACTIONS = {"status", "list", "switch", "rotate", "check"}
 MUTATING_ACTIONS = {"switch", "rotate"}
 PROFILE_RE = re.compile(r"^[a-zA-Z0-9._-]+\.conf$")
+# C2 (Этап 1): профиль без WARP-маскировки. Switch на такой профиль требует
+# явного подтверждения оператора; после подтверждения в /switch уходит
+# allow_no_warp=True (демон иначе отклонит с 403).
+NO_WARP_RE = re.compile(r"no[_-]?warp", re.IGNORECASE)
+
+
+def is_no_warp(profile: str | None) -> bool:
+    return bool(profile) and NO_WARP_RE.search(profile) is not None
 
 
 def _extract_token(args: list[Any]) -> tuple[list[str], str | None]:
@@ -49,11 +57,26 @@ def _extract_token(args: list[Any]) -> tuple[list[str], str | None]:
     return clean_args, token
 
 
+def _confirmation_required(action: str, allow_no_warp: bool, payload_details: dict[str, Any]) -> ConfirmationRequired:
+    """Запрос одноразового токена подтверждения; для NO_WARP — явное предупреждение."""
+    generated_token = confirmation_manager.request_token("vpn_ctl", payload_details)
+    no_warp_warning = (
+        " WARNING: this profile is NO_WARP-class — WARP masking/DNS-over-WARP "
+        "will be DISABLED for the scanner egress (raw exit IP, no WARP IP rotation). "
+        if allow_no_warp
+        else ""
+    )
+    return ConfirmationRequired(
+        f"VPN gateway action '{action}' requires operator confirmation. "
+        f"{no_warp_warning}"
+        f"Pass '--confirm-token {generated_token}' to execute.",
+        token=generated_token,
+    )
+
+
 def validate(args: list[Any]) -> list[str]:
     if not VPN_API_TOKEN and os.getenv("SKIP_VPN_TOKEN_CHECK", "").lower() not in {"1", "true", "yes"}:
-        raise ValidationError(
-            "VPN_API_TOKEN is not configured; refusing unauthenticated VPN gateway control."
-        )
+        raise ValidationError("VPN_API_TOKEN is not configured; refusing unauthenticated VPN gateway control.")
 
     if not args:
         return ["status"]
@@ -64,9 +87,7 @@ def validate(args: list[Any]) -> list[str]:
 
     action = clean_args[0].lower()
     if action not in ALLOWED_ACTIONS:
-        raise ValidationError(
-            f"Unsupported vpn_ctl action '{action}'. Allowed: {', '.join(sorted(ALLOWED_ACTIONS))}"
-        )
+        raise ValidationError(f"Unsupported vpn_ctl action '{action}'. Allowed: {', '.join(sorted(ALLOWED_ACTIONS))}")
 
     profile: str | None = None
     if action == "switch":
@@ -77,17 +98,13 @@ def validate(args: list[Any]) -> list[str]:
             raise ValidationError(f"Invalid profile filename: {profile}")
 
     if action in MUTATING_ACTIONS:
-        payload_details = {"action": action, "profile": profile}
+        allow_no_warp = action == "switch" and is_no_warp(profile)
+        payload_details = {"action": action, "profile": profile, "allow_no_warp": allow_no_warp}
         if token:
             if not confirmation_manager.verify_and_consume("vpn_ctl", token, payload_details):
                 raise ValidationError("Invalid or expired confirmation token")
         else:
-            generated_token = confirmation_manager.request_token("vpn_ctl", payload_details)
-            raise ConfirmationRequired(
-                f"VPN gateway action '{action}' requires operator confirmation. "
-                f"Pass '--confirm-token {generated_token}' to execute.",
-                token=generated_token,
-            )
+            raise _confirmation_required(action, allow_no_warp, payload_details)
 
     return [action, profile] if profile else [action]
 
@@ -99,7 +116,7 @@ def execute(args: list[str], timeout: int = 30) -> dict[str, Any]:
     endpoint_map = {
         "status": ("GET", "/status", None),
         "list": ("GET", "/profiles", None),
-        "switch": ("POST", "/switch", {"profile": profile} if profile else None),
+        "switch": ("POST", "/switch", {"profile": profile, "allow_no_warp": is_no_warp(profile)} if profile else None),
         "rotate": ("POST", "/rotate", None),
         "check": ("POST", "/check", None),
     }
@@ -128,11 +145,16 @@ def execute(args: list[str], timeout: int = 30) -> dict[str, Any]:
                 "gateway": body,
             }
     except urllib.error.HTTPError as exc:
-        err_body = exc.read(2048).decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"VPN gateway returned HTTP {exc.code} on '{action}': {err_body}"
-        ) from exc
+        # H2/H3: не теряем детали 403 (no_WARP без флага), 409 (switch/rotate
+        # in progress) и 503 (rolled_back/restored_profile) — парсим detail из тела.
+        err_body = exc.read(4096).decode("utf-8", errors="replace")
+        detail = err_body
+        try:
+            parsed = json.loads(err_body)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and "detail" in parsed:
+            detail = json.dumps(parsed["detail"], ensure_ascii=False)
+        raise RuntimeError(f"VPN gateway returned HTTP {exc.code} on '{action}': {detail}") from exc
     except Exception as exc:
-        raise RuntimeError(
-            f"VPN gateway request failed on '{action}': {exc}"
-        ) from exc
+        raise RuntimeError(f"VPN gateway request failed on '{action}': {exc}") from exc
