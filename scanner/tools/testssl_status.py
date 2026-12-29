@@ -9,10 +9,10 @@ import re
 import time
 
 from tools.naabu_status import _worker_alive
-from tools.testssl import degraded_block
+from tools.testssl import assess_ip_target_testability, degraded_block
 from wrappers.common import atomic_write_json
 from wrappers.policy import check_tool
-from wrappers.validation import ValidationError
+from wrappers.validation import ValidationError, parse_literal
 
 JOBS_DIR = os.path.join(os.getenv("SCANNER_DATA_DIR", "/opt/data/scanner"), "jobs")
 UUID_RE = re.compile(
@@ -67,6 +67,30 @@ def execute(args: list, timeout: int = 10) -> dict:
         }
         # Batch 10 (TS-02): degraded-флаги на верхнем уровне результата.
         result.update(degraded_block(result["findings"]))
+        # v1.2.5 (P1): bare-IP цель без SNI — если сертификат не вытянут /
+        # handshake провалился, «TLS1_2/TLS1_3 not offered» являются артефактами
+        # хендшейка: помечаем not-testable, сырые scanProblem выносим в
+        # отдельное поле, ложные findings очищаем (в suppressed_findings).
+        job_sni = job.get("sni")
+        job_target = str(job.get("target") or "")
+        if job_sni is None and parse_literal(job_target) is not None:
+            assessment = assess_ip_target_testability(result["findings"])
+            if assessment["not_testable"]:
+                result["findings"] = assessment["findings"]
+                result["degraded"] = True
+                reasons = list(result.get("degraded_reasons") or [])
+                if "sni_required" not in reasons:
+                    reasons.append("sni_required")
+                result["degraded_reasons"] = reasons
+                result["sni_required"] = True
+                result["scan_problems"] = assessment["scan_problems"]
+                if assessment["suppressed_findings"]:
+                    result["suppressed_findings"] = assessment["suppressed_findings"]
+                result["warning"] = (
+                    "Target is a bare IP without SNI: the server did not present a certificate "
+                    "(handshake failed); 'TLS1_2/TLS1_3 not offered' lines are handshake "
+                    "artifacts, not confirmed vulnerabilities. Re-run against a domain (with SNI)."
+                )
         if status == "partial":
             result["degraded"] = True
             reasons = list(result.get("degraded_reasons") or [])

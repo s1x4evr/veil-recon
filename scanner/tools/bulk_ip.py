@@ -122,6 +122,24 @@ def _triage_single_ip(ip: str, per_source_timeout: int = 5) -> dict:
         summary["threat_level"] = "SUSPICIOUS"
     elif not abuse_ok:
         summary["threat_level"] = "UNVERIFIED"
+    else:
+        # v1.2.5 (P2): CLEAN — только когда все источники проверены и чисты.
+        # Если VT не проверялся ИЛИ часть источников упала, а детектов нет —
+        # это «нет сигнала», а не «чисто»: раньше агрегатор выдавал ложный
+        # CLEAN при vt_checked=False / источниках в sources_failed.
+        unverified = []
+        if not summary["vt_checked"]:
+            unverified.append("virustotal_not_checked")
+        if summary["sources_failed"]:
+            unverified.append("sources_failed: " + ",".join(summary["sources_failed"]))
+        if unverified:
+            summary["threat_level"] = "NO_SIGNAL"
+            summary["partial"] = True
+            summary["threat_level_note"] = (
+                "No positive detection, but not all sources verified ("
+                + "; ".join(unverified)
+                + ") — CLEAN is not warranted; treat as NO_SIGNAL."
+            )
 
     return summary
 
@@ -169,8 +187,9 @@ def execute(args: list | tuple, timeout: int = DEFAULT_TIMEOUT) -> dict:
         "MALICIOUS": 1,
         "SUSPICIOUS": 2,
         "UNVERIFIED": 3,
-        "CLEAN": 4,
-        "ERROR": 5,
+        "NO_SIGNAL": 4,
+        "CLEAN": 5,
+        "ERROR": 6,
     }
     sorted_items = sorted(items, key=lambda x: level_priority.get(x.get("threat_level"), 99))
 

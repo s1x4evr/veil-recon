@@ -411,11 +411,16 @@ class ScannerAPIHandler(BaseHTTPRequestHandler):
                     # Валидируем и получаем нормализованный список аргументов
                     validated_args = t_def.validate(args)
                 except ConfirmationRequired as c_exc:
+                    # v1.2.5 (UX): токен в корне (обратная совместимость) +
+                    # дубль в data["token"] — единый путь чтения для обоих
+                    # контуров (/execute и /jobs).
+                    _confirm_token = getattr(c_exc, "token", None)
                     self._send_json(
                         200,
                         {
                             "status": "confirmation_required",
-                            "token": getattr(c_exc, "token", None),
+                            "token": _confirm_token,
+                            "data": {"token": _confirm_token},
                             "error": str(c_exc),
                         },
                     )

@@ -476,9 +476,14 @@ def execute(
                 "message": str(exc),
             }
         )
+        token = getattr(exc, "token", None)
         return {
             "status": "confirmation_required",
-            "token": getattr(exc, "token", None),
+            # v1.2.5 (UX): токен остаётся в корне ответа (обратная
+            # совместимость) и дублируется в data["token"], чтобы оба пути
+            # чтения (root и data.*) работали одинаково (gateway_switch и др.).
+            "token": token,
+            "data": {"token": token},
             "error": str(exc),
             "code": "confirmation_required",
         }

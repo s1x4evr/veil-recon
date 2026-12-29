@@ -263,6 +263,112 @@ def degraded_block(findings) -> dict:
     return {"degraded": bool(reasons), "degraded_reasons": reasons}
 
 
+# ============================================================
+# v1.2.5 (P1): bare-IP цель без SNI — NOT TESTABLE вместо ложных findings
+# ============================================================
+
+# Маркер в тексте scanProblem: сертификат не вытянут (handshake не состоялся).
+_CERT_RETRIEVAL_MARKER = "no server certificate could be retrieved"
+
+# Префиксы id симуляций протоколов, которые при провале хендшейка testssl.sh
+# печатает как «TLS1_2 not offered» — это артефакт, а не подтверждённая
+# уязвимость.
+_FALSE_VULN_ID_PREFIXES = ("tls1_2", "tls1_3")
+_FALSE_VULN_TEXT_MARKER = "not offered"
+
+
+def _normalized_finding_id(item) -> str:
+    # testssl.sh использует id вида «TLS1.2»/«TLS1.3»/«cmdline_ip-target» —
+    # нормализуем точку/дефис/пробел в подчёркивание для предикатов.
+    raw = str(item.get("id") or item.get("test_id") or "")
+    return raw.strip().lower().replace(" ", "").replace("-", "_").replace(".", "_")
+
+
+def _finding_text(item) -> str:
+    return str(item.get("finding") or item.get("description") or "").strip()
+
+
+def assess_ip_target_testability(findings) -> dict:
+    """v1.2.5 (P1): проверка testability TLS-прогона по голому IP (без SNI).
+
+    Если сервер не отдал сертификат (scanProblem «No server certificate could
+    be retrieved», ``cert_numbers == 0`` или ``cmdline_ip-target`` при нулевых
+    протокольных findings), строки «TLS1_2/TLS1_3 not offered» — артефакты
+    неудавшегося handshake, а не подтверждённые уязвимости. Функция:
+
+    * выносит сырые тексты scanProblem в ``scan_problems``;
+    * убирает ложные «not offered» findings из возвращаемого списка и
+      сохраняет их в ``suppressed_findings`` (ключи ответа обратимы);
+    * помечает ``not_testable``.
+    """
+    items = _finding_items(findings)
+
+    scan_problems: list[str] = []
+    cert_numbers_zero = False
+    ip_target_cmdline = False
+    protocol_findings = 0
+
+    for item in items:
+        finding_id = _normalized_finding_id(item)
+        text = _finding_text(item)
+        low_text = text.lower()
+
+        if finding_id.startswith("scanproblem") or _CERT_RETRIEVAL_MARKER in low_text:
+            problem = text[:300] if text else "scanProblem"
+            if problem not in scan_problems:
+                scan_problems.append(problem)
+
+        if finding_id == "cert_numbers":
+            try:
+                if int(str(item.get("value", item.get("finding"))).strip()) == 0:
+                    cert_numbers_zero = True
+            except (TypeError, ValueError):
+                pass
+
+        if finding_id.startswith("cmdline"):
+            ip_target_cmdline = True
+
+        if finding_id.startswith("tls") and not finding_id.startswith("scanproblem"):
+            protocol_findings += 1
+
+    # «cmdline_ip-target при нулевых протоколах»: testssl получил IP-литерал и
+    # не провёл ни одного протокольного проб.
+    zero_protocols_ip_target = ip_target_cmdline and protocol_findings == 0
+
+    not_testable = bool(scan_problems) or cert_numbers_zero or zero_protocols_ip_target
+
+    if not not_testable:
+        return {
+            "not_testable": False,
+            "scan_problems": [],
+            "findings": findings if isinstance(findings, list) else items,
+            "suppressed_findings": [],
+            "cert_numbers_zero": False,
+        }
+
+    kept = []
+    suppressed = []
+    source_items = findings if isinstance(findings, list) else items
+    for item in source_items:
+        if isinstance(item, dict):
+            finding_id = _normalized_finding_id(item)
+            text = _finding_text(item)
+            if any(finding_id.startswith(p) for p in _FALSE_VULN_ID_PREFIXES) and (
+                _FALSE_VULN_TEXT_MARKER in text.lower()
+            ):
+                suppressed.append(item)
+                continue
+        kept.append(item)
+
+    return {
+        "not_testable": True,
+        "scan_problems": scan_problems,
+        "findings": kept,
+        "suppressed_findings": suppressed,
+        "cert_numbers_zero": cert_numbers_zero,
+    }
+
+
 def validate(args: list) -> list:
     if not isinstance(args, list) or len(args) not in {1, 2}:
         raise ValidationError("Usage: testssl <target_host_or_domain> [port]")
